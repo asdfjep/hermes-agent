@@ -166,3 +166,80 @@ def test_run_slash_reclaim_running_task(kanban_home):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# #68613: unblock positional preflight (no partial mutation)
+# ---------------------------------------------------------------------------
+
+
+def test_unblock_rejects_reason_looking_positional_before_mutation(kanban_home, capsys):
+    """Reason text before a real id must not partially unblock."""
+    import re
+
+    out = kc.run_slash("create 'x' --assignee alice")
+    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
+    kc.run_slash(f"claim {tid}")
+    assert "Blocked" in kc.run_slash(f"block {tid} 'need decision'")
+
+    ns = argparse.Namespace(
+        task_ids=["skill external_dirs fixed; retry review", tid],
+        reason=None,
+    )
+    code = kc._cmd_unblock(ns)
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "invalid task id" in captured.err
+    assert "--reason" in captured.err
+    assert "No tasks were unblocked" in captured.err
+    show = kc.run_slash(f"show {tid}")
+    assert "blocked" in show.lower()
+
+
+def test_unblock_with_reason_flag_and_valid_id(kanban_home):
+    import re
+
+    out = kc.run_slash("create 'x' --assignee alice")
+    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
+    kc.run_slash(f"claim {tid}")
+    kc.run_slash(f"block {tid} 'need decision'")
+    ns = argparse.Namespace(task_ids=[tid], reason="skill external_dirs fixed")
+    assert kc._cmd_unblock(ns) == 0
+    show = kc.run_slash(f"show {tid}")
+    status_line = next(
+        line for line in show.splitlines() if line.strip().lower().startswith("status")
+    )
+    assert "blocked" not in status_line.lower()
+    assert "ready" in status_line.lower() or "todo" in status_line.lower()
+
+
+def test_unblock_accepts_legacy_short_hex_ids(kanban_home, capsys):
+    """Legacy short t_<hex> ids (any length) must still unblock (#68668 policy)."""
+    import re
+
+    out = kc.run_slash("create 'x' --assignee alice")
+    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
+    # Synthesize a short-looking id shape for the validator itself.
+    assert kc._looks_like_task_id("t_abcd")
+    assert kc._looks_like_task_id(tid)
+    assert not kc._looks_like_task_id("skill external_dirs fixed")
+    assert not kc._looks_like_task_id("")
+
+
+def test_unblock_bulk_valid_ids_no_partial_on_unknown(kanban_home, capsys):
+    """Unknown but well-formed ids must not crash; valid blocked ids still unblock."""
+    import re
+
+    out = kc.run_slash("create 'x' --assignee alice")
+    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
+    kc.run_slash(f"claim {tid}")
+    kc.run_slash(f"block {tid} 'need decision'")
+    ns = argparse.Namespace(task_ids=[tid, "t_deadbeef"], reason=None)
+    code = kc._cmd_unblock(ns)
+    captured = capsys.readouterr()
+    # One success, one cannot-unblock → non-zero, but the valid one unblocked.
+    assert code == 1
+    show = kc.run_slash(f"show {tid}")
+    status_line = next(
+        line for line in show.splitlines() if line.strip().lower().startswith("status")
+    )
+    assert "blocked" not in status_line.lower()
+
