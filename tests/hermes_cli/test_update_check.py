@@ -58,5 +58,74 @@ def test_prefetch_non_blocking():
         assert banner._update_result == 5
 
 
+def test_diverged_with_positive_behind_returns_diverged(tmp_path, monkeypatch):
+    """behind>0 without HEAD ancestor of origin/main => UPDATE_DIVERGED."""
+    from unittest.mock import MagicMock
 
+    from hermes_cli.banner import UPDATE_DIVERGED, _check_via_local_git
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+
+    def fake_run(cmd, **kwargs):
+        cmd = list(cmd)
+        if cmd[:3] == ["git", "rev-list", "--count"]:
+            return MagicMock(returncode=0, stdout="1" + chr(10))
+        if cmd[:3] == ["git", "merge-base", "--is-ancestor"]:
+            return MagicMock(returncode=1, stdout="")
+        if cmd[:2] == ["git", "fetch"]:
+            return MagicMock(returncode=0, stdout="")
+        return MagicMock(returncode=0, stdout="")
+
+    monkeypatch.setattr("hermes_cli.banner.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "hermes_cli.banner._git_stdout",
+        lambda args, cwd=None: (
+            "https://github.com/NousResearch/hermes-agent.git"
+            if list(args)[:2] == ["remote", "get-url"]
+            else (
+                "false"
+                if list(args)[:2] == ["rev-parse", "--is-shallow-repository"]
+                else ""
+            )
+        ),
+    )
+    assert _check_via_local_git(repo) == UPDATE_DIVERGED
+
+
+def test_diverged_with_zero_behind_returns_diverged(tmp_path, monkeypatch):
+    """behind==0 can still be diverged when neither tip is ancestor."""
+    from unittest.mock import MagicMock
+
+    from hermes_cli.banner import UPDATE_DIVERGED, _check_via_local_git
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+
+    def fake_run(cmd, **kwargs):
+        cmd = list(cmd)
+        if cmd[:3] == ["git", "rev-list", "--count"]:
+            return MagicMock(returncode=0, stdout="0" + chr(10))
+        if cmd[:3] == ["git", "merge-base", "--is-ancestor"]:
+            return MagicMock(returncode=1, stdout="")
+        if cmd[:2] == ["git", "fetch"]:
+            return MagicMock(returncode=0, stdout="")
+        return MagicMock(returncode=0, stdout="")
+
+    monkeypatch.setattr("hermes_cli.banner.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "hermes_cli.banner._git_stdout",
+        lambda args, cwd=None: (
+            "https://github.com/NousResearch/hermes-agent.git"
+            if list(args)[:2] == ["remote", "get-url"]
+            else (
+                "false"
+                if list(args)[:2] == ["rev-parse", "--is-shallow-repository"]
+                else ""
+            )
+        ),
+    )
+    assert _check_via_local_git(repo) == UPDATE_DIVERGED
 
