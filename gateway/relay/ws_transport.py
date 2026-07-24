@@ -688,7 +688,7 @@ class WebSocketRelayTransport:
         platform: Optional[str] = None,
     ) -> Dict[str, Any]:
         if self._ws is None:
-            return {"success": False, "error": "relay transport not connected"}
+            return self._disconnected_outbound_result()
         request_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
@@ -713,6 +713,13 @@ class WebSocketRelayTransport:
         finally:
             self._pending.pop(request_id, None)
 
+    def _disconnected_outbound_result(self) -> Dict[str, Any]:
+        return {
+            "success": False,
+            "error": "relay transport not connected",
+            "retryable": not self._auth_revoked and not self._closing,
+        }
+
     # ── wire I/O ─────────────────────────────────────────────────────────
     async def _send(self, frame: Dict[str, Any]) -> None:
         if self._ws is None:
@@ -720,10 +727,11 @@ class WebSocketRelayTransport:
         await self._ws.send(json.dumps(frame) + "\n")
 
     async def _read_loop(self) -> None:
-        assert self._ws is not None
+        ws = self._ws
+        assert ws is not None
         buf = ""
         try:
-            async for chunk in self._ws:
+            async for chunk in ws:
                 buf += chunk if isinstance(chunk, str) else chunk.decode("utf-8")
                 # Newline-delimited frames; keep any trailing partial line.
                 *lines, buf = buf.split("\n")
@@ -747,6 +755,11 @@ class WebSocketRelayTransport:
                     )
             elif not self._closing:
                 logger.warning("relay ws read loop ended: %s", exc)
+        # Do not leave a closed connection object looking live to outbound
+        # callers. Guard the assignment so an older reader can never clear a
+        # socket installed by a completed reconnect.
+        if self._ws is ws:
+            self._ws = None
         # Phase 5 §5.3: the socket closed. If reconnect is enabled and this was
         # NOT a deliberate disconnect(), kick the reconnect supervisor so the
         # gateway re-dials + re-handshakes (which triggers the connector's

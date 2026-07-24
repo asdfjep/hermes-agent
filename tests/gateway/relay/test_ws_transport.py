@@ -110,6 +110,31 @@ async def test_handshake_negotiates_descriptor(server):
 
 
 @pytest.mark.asyncio
+async def test_disconnected_outbound_is_retryable_until_auth_is_revoked():
+    transport = WebSocketRelayTransport("ws://127.0.0.1:1", "slack", "bot-1")
+
+    disconnected = await transport.send_outbound(
+        {"op": "send"},
+        platform="slack",
+    )
+
+    assert disconnected == {
+        "success": False,
+        "error": "relay transport not connected",
+        "retryable": True,
+    }
+
+    transport._auth_revoked = True
+    revoked = await transport.send_outbound({"op": "send"}, platform="slack")
+
+    assert revoked == {
+        "success": False,
+        "error": "relay transport not connected",
+        "retryable": False,
+    }
+
+
+@pytest.mark.asyncio
 async def test_inbound_frame_reaches_handler(server):
     server._to_push = [
         {
@@ -179,6 +204,38 @@ class _Revoking4401Server:
 
 
 @pytest.mark.asyncio
+async def test_4401_before_handshake_is_retryable_after_real_socket_close():
+    """A cold-start close is a known-safe refusal after the reader observes it."""
+    srv = _Revoking4401Server(send_descriptor_first=False)
+    await srv.start()
+    transport = WebSocketRelayTransport(
+        srv.url,
+        "discord",
+        "appShared",
+        reconnect=False,
+    )
+    try:
+        await transport.connect()
+        assert transport._reader is not None
+        await transport._reader
+
+        assert transport.auth_revoked is False
+        assert transport._ws is None
+        result = await transport.send_outbound(
+            {"op": "send"},
+            platform="discord",
+        )
+        assert result == {
+            "success": False,
+            "error": "relay transport not connected",
+            "retryable": True,
+        }
+    finally:
+        await transport.disconnect()
+        await srv.stop()
+
+
+@pytest.mark.asyncio
 async def test_4401_after_handshake_is_terminal_no_reconnect():
     """A 4401 close AFTER a successful handshake = a revoked credential (opt-out):
     the transport latches auth_revoked and does NOT spin the reconnect supervisor."""
@@ -203,6 +260,13 @@ async def test_4401_after_handshake_is_terminal_no_reconnect():
         # Give a reconnect (if it were going to happen) time to NOT happen.
         await asyncio.sleep(0.2)
         assert t._supervisor is None
+        assert t._ws is None
+        result = await t.send_outbound({"op": "send"}, platform="discord")
+        assert result == {
+            "success": False,
+            "error": "relay transport not connected",
+            "retryable": False,
+        }
     finally:
         await t.disconnect()
         await srv.stop()
