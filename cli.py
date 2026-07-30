@@ -8175,13 +8175,18 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         # /new and silently reset the model to the stale import-time value
         # (#71188).  The same staleness applies to the agent-scoped settings
         # re-derived below; re-read them from the fresh config too.
-        _fresh_config = load_cli_config()
+        _fresh_config = load_cli_config() or {}
+        # load_cli_config() always supplies agent/model defaults in production,
+        # but defend against thin/malformed returns so /new never KeyErrors.
+        _agent_cfg = _fresh_config.get("agent")
+        if not isinstance(_agent_cfg, dict):
+            _agent_cfg = {}
         self.reasoning_config = _parse_reasoning_config(
-            _fresh_config["agent"].get("reasoning_effort", "")
+            _agent_cfg.get("reasoning_effort", "")
         )
         self._pending_one_turn_model_restore = None
         self.service_tier = _parse_service_tier_config(
-            _fresh_config["agent"].get("service_tier", "")
+            _agent_cfg.get("service_tier", "")
         )
         _model_config = _fresh_config.get("model", {})
         _config_model = (
