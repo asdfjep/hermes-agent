@@ -1099,10 +1099,10 @@ export interface StartWorkSessionRequest {
 export const $startWorkSessionRequest = atom<StartWorkSessionRequest | null>(null)
 
 // Keyboard-driven "spin up a new worktree" intent. The composer's coding rail
-// owns the name dialog (it has the active repo + branch context), so a global
-// hotkey just bumps this token; the rail opens its branch-off dialog in
-// response. A monotonic token re-fires even on repeat presses. No-ops off a
-// repo (the rail isn't mounted), which is the right "nothing to branch" outcome.
+// controller owns the name dialog (it has the active repo + branch context),
+// so a global hotkey just bumps this token; the controller opens its branch-off
+// dialog in response. A monotonic token re-fires even on repeat presses. It
+// no-ops without a repo path, which is the right "nothing to branch" outcome.
 export const $newWorktreeRequest = atom(0)
 
 export function requestNewWorktree(): void {

@@ -24,7 +24,6 @@ import { $autoSpeakReplies } from '@/store/voice-prefs'
 import { useTheme } from '@/themes'
 
 import { AttachmentList } from './attachments'
-import { CodingStatusVisibility } from './coding-status-visibility'
 import {
   acceptsTriggerCompletion,
   COMPOSER_FADE_BACKGROUND,
@@ -70,7 +69,6 @@ import {
 } from './rich-editor'
 import { useComposerScope } from './scope'
 import { ComposerStatusStack } from './status-stack'
-import { CodingStatusRow } from './status-stack/coding-row'
 import { extractClipboardImageBlobs, openDirectiveScope } from './text-utils'
 import { ComposerTriggerPopover } from './trigger-popover'
 import type { ChatBarProps } from './types'
@@ -78,6 +76,7 @@ import { isRedoShortcut, isUndoShortcut } from './undo-history'
 import { UrlDialog } from './url-dialog'
 import { chipTypedUrlOnSpace, linkifyUrls } from './url-refs'
 import { VoiceActivity, VoicePlaybackActivity } from './voice-activity'
+import { WorktreeRequestController } from './worktree-request-controller'
 
 export function ChatBar({
   busy,
@@ -1194,20 +1193,19 @@ export function ChatBar({
                     composerSurfaceGlass
                   )}
                 />
-                <CodingStatusVisibility config={config}>
-                  <CodingStatusRow
-                    onBranchOff={handleBranchOff}
-                    onConvertBranch={handleConvertBranch}
-                    onListBranches={handleListBranches}
-                    // A tile's rail reviews ITS worktree: pin the pane's scope to
-                    // this surface's cwd. Main keeps the classic follow-the-
-                    // active-session scope (null).
-                    onOpen={() => toggleReview(scope.target === 'main' ? null : (cwd ?? null))}
-                    onOpenWorktree={openInWorktree}
-                    onSwitchBranch={handleSwitchBranch}
-                    repoPath={cwd}
-                  />
-                </CodingStatusVisibility>
+                <WorktreeRequestController
+                  config={config}
+                  onBranchOff={handleBranchOff}
+                  onConvertBranch={handleConvertBranch}
+                  onListBranches={handleListBranches}
+                  // A tile's rail reviews ITS worktree: pin the pane's scope to
+                  // this surface's cwd. Main keeps the classic follow-the-
+                  // active-session scope (null).
+                  onOpen={() => toggleReview(scope.target === 'main' ? null : (cwd ?? null))}
+                  onOpenWorktree={openInWorktree}
+                  onSwitchBranch={handleSwitchBranch}
+                  repoPath={cwd}
+                />
                 <div
                   className={cn(
                     'relative z-1 flex min-h-0 w-full flex-col gap-(--composer-row-gap) overflow-hidden rounded-[inherit] px-(--composer-surface-pad-x) py-(--composer-surface-pad-y) transition-opacity duration-200 ease-out',

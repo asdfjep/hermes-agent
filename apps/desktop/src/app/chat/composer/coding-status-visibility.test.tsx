@@ -1,9 +1,26 @@
-import { cleanup, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { act, cleanup, render, screen } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+import { $newWorktreeRequest, requestNewWorktree } from '@/store/projects'
 
 import { CodingStatusVisibility, shouldShowCodingStatus } from './coding-status-visibility'
+import { WorktreeRequestController } from './worktree-request-controller'
 
-afterEach(cleanup)
+const originalHermesDesktop = window.hermesDesktop
+
+afterEach(() => {
+  cleanup()
+  window.hermesDesktop = originalHermesDesktop
+})
+
+beforeEach(() => {
+  $newWorktreeRequest.set(0)
+  window.hermesDesktop = {
+    git: {
+      baseBranchList: async () => [{ isDefault: true, isRemote: false, name: 'main' }]
+    }
+  } as unknown as Window['hermesDesktop']
+})
 
 describe('shouldShowCodingStatus', () => {
   it('keeps the row visible when config is unavailable or unset', () => {
@@ -45,5 +62,29 @@ describe('CodingStatusVisibility', () => {
     )
 
     expect(screen.getByTestId('coding-status-row')).not.toBeNull()
+  })
+})
+
+describe('WorktreeRequestController', () => {
+  it('keeps workspace.newWorktree reachable while the status row is hidden', async () => {
+    const props = {
+      config: { display: { show_coding_status: false } },
+      onOpenWorktree: () => {},
+      repoPath: '/repo'
+    }
+
+    const { rerender } = render(<WorktreeRequestController {...props} />)
+
+    await act(async () => {
+      requestNewWorktree()
+      await Promise.resolve()
+    })
+
+    expect(await screen.findByRole('dialog')).not.toBeNull()
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
+
+    rerender(<WorktreeRequestController {...props} config={{ display: { show_coding_status: true } }} />)
+
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
   })
 })
