@@ -1,31 +1,107 @@
-"""#71180: Gateway must not re-broadcast shutdown notification on every process cycle."""
+"""#71180: persisted shutdown-notification dedup across process restarts."""
 
-import inspect
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
 
 
-def test_shutdown_notify_cooldown_exists():
-    """Verify that gateway/run.py has the persisted dedup helpers."""
-    from gateway import run
-    src = inspect.getsource(run)
+@pytest.fixture
+def hermes_home(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    # Refresh module path binding after HERMES_HOME change.
+    import gateway.run as gr
+    monkeypatch.setattr(gr, "_hermes_home", home)
+    return home
 
-    assert "_shutdown_notify_cooldown_seconds" in src, (
-        "gateway/run.py must have _shutdown_notify_cooldown_seconds (#71180)"
+
+def _write_config(home: Path, cooldown):
+    (home / "config.yaml").write_text(
+        f"gateway:\n  shutdown_notify_cooldown: {cooldown}\n",
+        encoding="utf-8",
     )
-    assert "_should_suppress_shutdown_notify" in src, (
-        "gateway/run.py must have _should_suppress_shutdown_notify (#71180)"
-    )
-    assert "_shutdown_notify_sent_path" in src, (
-        "gateway/run.py must have _shutdown_notify_sent_path (#71180)"
-    )
-    assert "HERMES_GATEWAY_SHUTDOWN_NOTIFY_COOLDOWN" in src, (
-        "gateway/run.py must read HERMES_GATEWAY_SHUTDOWN_NOTIFY_COOLDOWN (#71180)"
-    )
 
 
-def test_fail_open_design():
-    """Verify fail-open comment is present — unreadable file must send."""
-    from gateway import run
-    src = inspect.getsource(run)
-    assert "fail open" in src.lower() or "Fail open" in src, (
-        "gateway/run.py must document fail-open semantics (#71180)"
-    )
+def test_cooldown_reads_config_yaml(hermes_home, monkeypatch):
+    import gateway.run as gr
+
+    monkeypatch.delenv("HERMES_GATEWAY_SHUTDOWN_NOTIFY_COOLDOWN", raising=False)
+    _write_config(hermes_home, 120)
+    assert gr._shutdown_notify_cooldown_seconds() == 120
+
+
+def test_zero_cooldown_disables_dedup(hermes_home, monkeypatch):
+    import gateway.run as gr
+
+    monkeypatch.delenv("HERMES_GATEWAY_SHUTDOWN_NOTIFY_COOLDOWN", raising=False)
+    _write_config(hermes_home, 0)
+    key = gr._shutdown_notify_dest_key("telegram", "1", None)
+    gr._record_shutdown_notify_sent(key)
+    assert gr._should_suppress_shutdown_notify(key, 0) is False
+
+
+def test_cross_process_suppression_within_cooldown(hermes_home, monkeypatch):
+    """A second process (fresh imports, same HERMES_HOME) must suppress."""
+    import gateway.run as gr
+
+    monkeypatch.delenv("HERMES_GATEWAY_SHUTDOWN_NOTIFY_COOLDOWN", raising=False)
+    _write_config(hermes_home, 60)
+    key = gr._shutdown_notify_dest_key("telegram", "home", None)
+    gr._record_shutdown_notify_sent(key)
+    assert gr._should_suppress_shutdown_notify(key, 60) is True
+
+    # Simulate second process: re-bind path, do not call record again.
+    path = hermes_home / ".shutdown_notify_sent.json"
+    assert path.exists()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert key in data
+    assert gr._should_suppress_shutdown_notify(key, 60) is True
+
+
+def test_expiry_allows_resend(hermes_home, monkeypatch):
+    import gateway.run as gr
+
+    key = gr._shutdown_notify_dest_key("discord", "chan", None)
+    path = hermes_home / ".shutdown_notify_sent.json"
+    path.write_text(json.dumps({key: time.time() - 120}), encoding="utf-8")
+    assert gr._should_suppress_shutdown_notify(key, 60) is False
+
+
+def test_corrupt_state_fail_open(hermes_home, monkeypatch):
+    import gateway.run as gr
+
+    path = hermes_home / ".shutdown_notify_sent.json"
+    path.write_text("{not-json", encoding="utf-8")
+    key = gr._shutdown_notify_dest_key("telegram", "1", None)
+    assert gr._should_suppress_shutdown_notify(key, 60) is False
+
+
+def test_future_timestamp_rewritten_not_infinite(hermes_home, monkeypatch):
+    import gateway.run as gr
+
+    key = gr._shutdown_notify_dest_key("telegram", "1", None)
+    path = hermes_home / ".shutdown_notify_sent.json"
+    future = time.time() + 10_000
+    path.write_text(json.dumps({key: future}), encoding="utf-8")
+
+    # First check clamps + rewrites. Immediate second check still suppresses
+    # (cooldown from clamp time), but disk value is no longer far-future.
+    assert gr._should_suppress_shutdown_notify(key, 60) is True
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert float(data[key]) <= time.time() + 1
+
+    # After cooldown elapses from rewritten stamp, send is allowed.
+    path.write_text(json.dumps({key: time.time() - 61}), encoding="utf-8")
+    assert gr._should_suppress_shutdown_notify(key, 60) is False
+
+
+def test_missing_state_file_fail_open(hermes_home):
+    import gateway.run as gr
+
+    key = gr._shutdown_notify_dest_key("telegram", "1", None)
+    assert gr._should_suppress_shutdown_notify(key, 60) is False

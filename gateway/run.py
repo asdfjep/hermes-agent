@@ -1709,19 +1709,32 @@ def _clear_planned_restart_notification() -> None:
 
 
 # Default cooldown window for home-channel shutdown notifications, in
-# seconds.  Override via the ``HERMES_GATEWAY_SHUTDOWN_NOTIFY_COOLDOWN``
-# environment variable.  Set to 0 to disable dedup (always send).
+# seconds.  Override via config.yaml ``gateway.shutdown_notify_cooldown``.
+# Set to 0 to disable dedup (always send).
 DEFAULT_SHUTDOWN_NOTIFY_COOLDOWN_SECONDS: int = 60
 
 
 def _shutdown_notify_cooldown_seconds() -> int:
     """Return the configured shutdown-notification cooldown in seconds.
 
-    Reads ``HERMES_GATEWAY_SHUTDOWN_NOTIFY_COOLDOWN`` (if set and parseable
-    as a non-negative int); otherwise falls back to the 60-second default.
-    A value of 0 disables dedup entirely.
+    Source of truth: ``gateway.shutdown_notify_cooldown`` in config.yaml
+    (default 60). A value of 0 disables dedup entirely. An internal env
+    override ``HERMES_GATEWAY_SHUTDOWN_NOTIFY_COOLDOWN`` is honoured only
+    when set (tests / emergency), matching other gateway bridges — it is
+    not a documented user-facing setting.
     """
     raw = os.environ.get("HERMES_GATEWAY_SHUTDOWN_NOTIFY_COOLDOWN")
+    if raw is None:
+        try:
+            from hermes_cli.config import read_user_config_raw
+
+            cfg = read_user_config_raw(_hermes_home / "config.yaml") or {}
+            gw = cfg.get("gateway") if isinstance(cfg, dict) else None
+            if isinstance(gw, dict) and "shutdown_notify_cooldown" in gw:
+                raw = gw.get("shutdown_notify_cooldown")
+        except Exception as exc:
+            logger.debug("shutdown_notify_cooldown config read failed: %s", exc)
+            raw = None
     if raw is not None:
         try:
             val = int(raw)
@@ -1730,7 +1743,7 @@ def _shutdown_notify_cooldown_seconds() -> int:
             return val
         except (TypeError, ValueError):
             logger.debug(
-                "Unparseable HERMES_GATEWAY_SHUTDOWN_NOTIFY_COOLDOWN=%r, "
+                "Unparseable gateway.shutdown_notify_cooldown=%r, "
                 "falling back to default %ds",
                 raw, DEFAULT_SHUTDOWN_NOTIFY_COOLDOWN_SECONDS,
             )
@@ -1783,10 +1796,16 @@ def _should_suppress_shutdown_notify(dest_key: str, cooldown_seconds: int) -> bo
         logger.debug("shutdown-notify dedup timestamp unparseable (%r); sending", last_sent_raw)
         return False
     now = time.time()
-    # Clamp future-dated timestamps to "now" so clock skew can't cause an
-    # infinite cooldown.
+    # Clamp future-dated timestamps to "now" and rewrite the state file so a
+    # skewed clock cannot pin suppression forever (local-only clamp left the
+    # future value on disk, re-suppressing every subsequent check).
     if last_sent > now:
         last_sent = now
+        try:
+            data[dest_key] = now
+            atomic_json_write(_shutdown_notify_sent_path(), data)
+        except Exception as exc:
+            logger.debug("Failed to rewrite future shutdown-notify timestamp: %s", exc)
     elapsed = now - last_sent
     return elapsed < cooldown_seconds
 
