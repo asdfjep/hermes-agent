@@ -152,8 +152,7 @@ def _sql_session_last_active_by_id(session_id_expr: str) -> str:
     )
 
 
-SCHEMA_VERSION = 25
-
+SCHEMA_VERSION = 26
 
 # FTS storage-layout version, tracked INDEPENDENTLY of SCHEMA_VERSION in the
 # state_meta key ``fts_storage_version``. The main schema version advances
@@ -377,7 +376,24 @@ CREATE INDEX IF NOT EXISTS idx_sessions_handoff_state
     ON sessions(handoff_state, started_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_system_prompt_hash
     ON sessions(system_prompt_hash);
-"""
+-- Byte-identical ACTIVE duplicate guard (#53461): two live rows may never
+-- share (session_id, role, content, timestamp). Partial so the intentional
+-- in-place-compaction pair — the same content+timestamp kept once as the
+-- soft-archived original (active=0, compacted=1) and once as the fresh
+-- active row — stays legal; the constraint bites only within the ACTIVE
+-- class, where a duplicate can only be a residual double-write. The
+-- columns here are exactly the conflict target of the ON CONFLICT clause
+-- on the messages INSERTs in hermes_state.py.
+-- LIMITATION: SQLite UNIQUE indexes treat NULL as distinct, so rows with
+-- content = NULL are NOT deduplicated by this index.  The v24 migration
+-- DELETE (in hermes_state_schema.py) uses GROUP BY, which collapses NULL
+-- into one group, so existing NULL-content duplicates are cleaned up on
+-- upgrade.  New NULL-content messages (rare: tool-call-only rows with no
+-- text) are outside the runtime guard — see
+-- test_state_db_duplicate_messages.py::TestNullContentBoundary.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_active_dedupe
+    ON messages(session_id, role, content, timestamp)
+    WHERE active = 1;"""
 
 
 # ── Deferred FTS rebuild bookkeeping (schema v23) ──
