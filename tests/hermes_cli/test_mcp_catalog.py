@@ -71,7 +71,7 @@ def _write_manifest(catalog_dir: Path, name: str, body: dict) -> Path:
     entry_dir = catalog_dir / name
     entry_dir.mkdir(exist_ok=True)
     path = entry_dir / "manifest.yaml"
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         yaml.safe_dump(body, f)
     return path
 
@@ -126,6 +126,7 @@ class TestManifestParsing:
         body = _basic_manifest(
             auth={
                 "type": "api_key",
+                "env_var": "DEMO_KEY",
                 "env": [
                     {"name": "DEMO_KEY", "prompt": "API key", "secret": True},
                     {"name": "DEMO_URL", "prompt": "Base URL", "secret": False, "required": False},
@@ -137,17 +138,41 @@ class TestManifestParsing:
 
         e = list_catalog()[0]
         assert e.auth.type == "api_key"
+        assert e.auth.env_var == "DEMO_KEY"
         assert len(e.auth.env) == 2
         assert e.auth.env[0].name == "DEMO_KEY"
         assert e.auth.env[0].secret is True
         assert e.auth.env[1].required is False
         assert e.auth.env[1].secret is False
 
+    def test_http_api_key_requires_declared_env_var(self, catalog_dir):
+        body = _basic_manifest(
+            transport={"type": "http", "url": "https://mcp.example.com/mcp"},
+            auth={
+                "type": "api_key",
+                "env": [{"name": "DEMO_KEY", "prompt": "key", "secret": True}],
+            },
+        )
+        path = _write_manifest(catalog_dir, "demo", body)
+        from hermes_cli.mcp_catalog import CatalogError, _parse_manifest
 
+        with pytest.raises(CatalogError, match="requires auth.env_var"):
+            _parse_manifest(path)
 
+    def test_auth_env_var_must_name_declared_auth_env(self, catalog_dir):
+        body = _basic_manifest(
+            transport={"type": "http", "url": "https://mcp.example.com/mcp"},
+            auth={
+                "type": "api_key",
+                "env_var": "OTHER_KEY",
+                "env": [{"name": "DEMO_KEY", "prompt": "key", "secret": True}],
+            },
+        )
+        path = _write_manifest(catalog_dir, "demo", body)
+        from hermes_cli.mcp_catalog import CatalogError, _parse_manifest
 
-
-
+        with pytest.raises(CatalogError, match="must name an auth.env entry"):
+            _parse_manifest(path)
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +218,35 @@ class TestInstall:
         assert get_env_value("DEMO_KEY") == "secret-val"
         assert "demo" in load_config()["mcp_servers"]
 
+    def test_install_http_api_key_references_env_without_leaking_secret(
+        self, catalog_dir, monkeypatch
+    ):
+        body = _basic_manifest(
+            transport={"type": "http", "url": "https://mcp.example.com/mcp"},
+            auth={
+                "type": "api_key",
+                "env_var": "DEMO_KEY",
+                "env": [{"name": "DEMO_KEY", "prompt": "key", "secret": True}],
+            },
+        )
+        _write_manifest(catalog_dir, "demo", body)
 
+        from hermes_cli import mcp_catalog
+        from hermes_cli.config import get_config_path, get_env_path
+        from hermes_cli.mcp_catalog import install_entry
+
+        secret = "secret-only-in-dotenv"
+        monkeypatch.delenv("DEMO_KEY", raising=False)
+        monkeypatch.setattr(mcp_catalog, "_prompt_input", lambda *a, **kw: secret)
+
+        install_entry(_entry("demo"), enable=True)
+
+        config_text = get_config_path().read_text(encoding="utf-8")
+        env_text = get_env_path().read_text(encoding="utf-8")
+        server = yaml.safe_load(config_text)["mcp_servers"]["demo"]
+        assert server["headers"] == {"Authorization": "Bearer ${DEMO_KEY}"}
+        assert secret not in config_text
+        assert f"DEMO_KEY={secret}" in env_text
 
 
 # ---------------------------------------------------------------------------

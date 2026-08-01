@@ -69,10 +69,11 @@ class EnvVarSpec:
 class AuthSpec:
     type: str  # "api_key" | "oauth" | "none"
     env: List[EnvVarSpec] = field(default_factory=list)
+    # Credential variable referenced by remote API-key auth headers.
+    env_var: Optional[str] = None
     # OAuth-specific (case 2: third-party provider like Google)
     provider: Optional[str] = None
     scopes: List[str] = field(default_factory=list)
-    env_var: Optional[str] = None
 
 
 @dataclass
@@ -223,12 +224,28 @@ def _parse_manifest(path: Path) -> CatalogEntry:
     if not isinstance(env_list_raw, list):
         raise CatalogError(f"{path}: auth.env must be a list")
     env_list = [_parse_env_spec(e) for e in env_list_raw]
+    env_var = auth_raw.get("env_var")
+    if a_type == "api_key":
+        if env_var is not None and (
+            not isinstance(env_var, str)
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env_var)
+        ):
+            raise CatalogError(f"{path}: invalid auth.env_var: {env_var!r}")
+        if env_var is not None and env_var not in {spec.name for spec in env_list}:
+            raise CatalogError(
+                f"{path}: auth.env_var {env_var!r} must name an auth.env entry"
+            )
+        if t_type == "http" and env_var is None:
+            raise CatalogError(
+                f"{path}: http api_key auth requires auth.env_var naming "
+                "the credential in auth.env"
+            )
     auth = AuthSpec(
         type=a_type,
         env=env_list,
+        env_var=env_var,
         provider=auth_raw.get("provider"),
         scopes=list(auth_raw.get("scopes") or []),
-        env_var=auth_raw.get("env_var"),
     )
 
     tools_raw = data.get("tools") or {}
@@ -506,6 +523,15 @@ def _build_server_config(
         cfg["url"] = t.url
         if entry.auth.type == "oauth":
             cfg["auth"] = "oauth"
+        elif entry.auth.type == "api_key":
+            if not entry.auth.env_var:
+                raise CatalogError(
+                    f"catalog entry '{entry.name}' uses http api_key auth "
+                    "without auth.env_var"
+            )
+            # The token itself stays in .env; config.yaml only gets an
+            # interpolation reference to the credential the manifest prompted.
+            cfg["headers"] = {"Authorization": f"Bearer ${{{entry.auth.env_var}}}"}
     return cfg
 
 
