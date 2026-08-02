@@ -7946,6 +7946,7 @@ def call_llm(
     api_mode: str = None,
     stream: bool = False,
     stream_options: dict = None,
+    route_callback: Optional[Callable[[str, Optional[str], str], None]] = None,
 ) -> Any:
     """Centralized synchronous LLM call.
 
@@ -8075,6 +8076,23 @@ def call_llm(
 
     # Log what we're about to do — makes auxiliary operations visible
     _base_info = str(getattr(client, "base_url", resolved_base_url) or "")
+    # Report the route ACTUALLY used on the wire (after auto-detection,
+    # fallback chains, and client construction) so callers that need to
+    # attribute a failure point at the real endpoint, not the pre-resolution
+    # guess from _resolve_task_provider_model (#72636). The base_url is
+    # query-stripped so credentials some proxies carry as ?key=... are not
+    # leaked into user-facing diagnostics; the callback also re-strips
+    # defensively in case a future caller bypasses this path.
+    if route_callback is not None:
+        try:
+            _clean_base, _dropped_q = _extract_url_query_params(_base_info)
+            route_callback(
+                resolved_provider or "auto",
+                final_model,
+                _clean_base,
+            )
+        except Exception:
+            logger.debug("route_callback error in call_llm", exc_info=True)
     if task:
         logger.info("Auxiliary %s: using %s (%s)%s",
                      task, resolved_provider or "auto", final_model or "default",
