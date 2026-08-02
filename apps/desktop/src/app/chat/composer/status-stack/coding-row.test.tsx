@@ -27,10 +27,12 @@ describe('CodingStatusRow', () => {
     cleanup()
   })
 
+  const onStartBranch = () => undefined
+
   it('opens the review pane from the branch and the diff counts, never the bar itself', () => {
     const onOpen = vi.fn()
 
-    const { container } = render(<CodingStatusRow onOpen={onOpen} repoPath="/repo" />)
+    const { container } = render(<CodingStatusRow onOpen={onOpen} onStartBranch={onStartBranch} repoPath="/repo" />)
 
     const bar = container.querySelector<HTMLElement>('.coding-status-bar')
 
@@ -47,7 +49,9 @@ describe('CodingStatusRow', () => {
   })
 
   it('wraps the click targets without adding a layout box', () => {
-    const { container } = render(<CodingStatusRow onOpen={() => undefined} repoPath="/repo" />)
+    const { container } = render(
+      <CodingStatusRow onOpen={() => undefined} onStartBranch={onStartBranch} repoPath="/repo" />
+    )
 
     // `display: contents` is what keeps the branch label and the counts direct
     // flex children of the row — the hit areas cost nothing visually.
@@ -58,7 +62,9 @@ describe('CodingStatusRow', () => {
   })
 
   it('parks the copy glyph against the end of the path, not the end of the row', () => {
-    render(<CodingStatusRow onOpen={() => undefined} repoPath="/Users/someone/www/repo" />)
+    render(
+      <CodingStatusRow onOpen={() => undefined} onStartBranch={onStartBranch} repoPath="/Users/someone/www/repo" />
+    )
 
     const path = screen.getByText('~/www/repo')
 
@@ -76,7 +82,9 @@ describe('CodingStatusRow', () => {
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
     clearNotifications()
 
-    render(<CodingStatusRow onOpen={() => undefined} repoPath="/Users/someone/www/repo" />)
+    render(
+      <CodingStatusRow onOpen={() => undefined} onStartBranch={onStartBranch} repoPath="/Users/someone/www/repo" />
+    )
 
     // Painted tildified, copied raw.
     expect(screen.getByText('~/www/repo')).toBeTruthy()
