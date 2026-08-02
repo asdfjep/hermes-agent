@@ -54,6 +54,30 @@ DELEGATE_BLOCKED_TOOLS = frozenset(
     ]
 )
 
+# Exact-name allowlist for runtime-enforced read-only delegations. Dual-use
+# surfaces (terminal, execute_code, browser_console, process, deferred MCP
+# bridges) are intentionally absent: prompt-only restrictions cannot make
+# those tools read-only.
+READ_ONLY_ALLOWED_TOOLS = frozenset(
+    {
+        "read_file",
+        "search_files",
+        "web_search",
+        "web_extract",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_back",
+        "browser_scroll",
+        "browser_get_images",
+        "browser_vision",
+        "vision_analyze",
+        "video_analyze",
+        "session_search",
+        "skill_view",
+        "skills_list",
+    }
+)
+
 
 # ---------------------------------------------------------------------------
 # Subagent approval callbacks
@@ -792,6 +816,7 @@ def _build_child_system_prompt(
     role: str = "leaf",
     max_spawn_depth: int = 2,
     child_depth: int = 1,
+    read_only: bool = False,
 ) -> str:
     """Build a focused system prompt for a child agent.
 
@@ -813,6 +838,14 @@ def _build_child_system_prompt(
             "\nWORKSPACE PATH:\n"
             f"{workspace_path}\n"
             "Use this exact path for local repository/workdir operations unless the task explicitly says otherwise."
+        )
+    if read_only:
+        parts.append(
+            "\n## READ-ONLY MODE (runtime-enforced)\n"
+            "You must not modify local files, repositories, processes, remote "
+            "systems, accounts, or external state. The runtime exposes only an "
+            "exact allowlist of read-only tools; do not claim writes or other "
+            "side effects. Report evidence and proposed changes instead."
         )
     parts.append(
         "\nComplete this task using the tools available to you. "
@@ -1212,6 +1245,8 @@ def _build_child_agent(
     # 'leaf' (default) cannot; 'orchestrator' retains the delegation
     # toolset subject to depth/kill-switch bounds applied below.
     role: str = "leaf",
+    # Runtime-enforced exact tool allowlist; also forces leaf role.
+    read_only: bool = False,
 ):
     """
     Build a child AIAgent on the main thread (thread-safe construction).
@@ -1234,7 +1269,13 @@ def _build_child_agent(
     child_depth = getattr(parent_agent, "_delegate_depth", 0) + 1
     max_spawn = _get_max_spawn_depth()
     orchestrator_ok = _get_orchestrator_enabled() and child_depth < max_spawn
-    effective_role = role if (role == "orchestrator" and orchestrator_ok) else "leaf"
+    # Read-only children are always leaves. Otherwise an orchestrator could
+    # escape the exact allowlist by spawning an unrestricted descendant.
+    effective_role = (
+        role
+        if (not read_only and role == "orchestrator" and orchestrator_ok)
+        else "leaf"
+    )
 
     # ── Subagent identity (stable across events, 0-indexed for TUI) ─────
     # subagent_id is generated here so the progress callback, the
@@ -1321,6 +1362,7 @@ def _build_child_agent(
         role=effective_role,
         max_spawn_depth=max_spawn,
         child_depth=child_depth,
+        read_only=read_only,
     )
     # Extract parent's API key so subagents inherit auth (e.g. Nous Portal).
     parent_api_key = getattr(parent_agent, "api_key", None)
@@ -1432,6 +1474,13 @@ def _build_child_agent(
         effective_provider = "copilot-acp"
         effective_api_mode = "chat_completions"
 
+    if read_only and effective_acp_command:
+        raise ValueError(
+            "read_only delegation is unavailable with ACP transports because "
+            "ACP executes outside Hermes' tool allowlist; use a direct API "
+            "provider or disable read_only explicitly"
+        )
+
     # Resolve reasoning config: delegation override > parent inherit
     parent_reasoning = getattr(parent_agent, "reasoning_config", None)
     child_reasoning = parent_reasoning
@@ -1516,6 +1565,9 @@ def _build_child_agent(
             fallback_model=parent_fallback,
             enabled_toolsets=child_toolsets,
             disabled_toolsets=child_disabled_toolsets,
+            allowed_tool_names=(
+                sorted(READ_ONLY_ALLOWED_TOOLS) if read_only else None
+            ),
             quiet_mode=True,
             ephemeral_system_prompt=child_prompt,
             log_prefix=f"[subagent-{task_index}]",
@@ -1543,14 +1595,23 @@ def _build_child_agent(
             **child_optional_kwargs,
         )
     child._print_fn = getattr(parent_agent, "_print_fn", None)
+    # Delegated children are autonomous: there is no user in their isolated
+    # session to re-prompt after a narration-only "I will..." response. Keep
+    # explicit user choices (false/model lists) intact, but harden the default
+    # auto mode so the existing bounded intent-ack continuation applies across
+    # child API modes rather than only codex_responses.
+    intent_ack_mode = getattr(child, "_intent_ack_continuation", "auto")
+    if isinstance(intent_ack_mode, str) and intent_ack_mode.lower() == "auto":
+        setattr(child, "_intent_ack_continuation", True)
     # Now the child exists, its session id can ride on every relayed event
     # (including the spawn_requested below — first emit happens after this).
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     # Set delegation depth so children can't spawn grandchildren
     child._delegate_depth = child_depth
     # Stash the post-degrade role for introspection (leaf if the
-    # kill switch or depth bounded the caller's requested role).
+    # kill switch, depth bound, or read-only mode bounded the caller's role).
     child._delegate_role = effective_role
+    child._delegate_read_only = bool(read_only)
     # Stash subagent identity for nested-delegation event propagation and
     # for _run_single_child / interrupt_subagent to look up by id.
     child._subagent_id = subagent_id
@@ -1960,6 +2021,22 @@ def _apply_summary_budget(results: List[Dict[str, Any]], parent_agent) -> None:
         )
 
 
+def _normalize_child_result(
+    entry: Dict[str, Any], child=None
+) -> Dict[str, Any]:
+    """Apply the public delegation-result envelope on every exit path."""
+    status = str(entry.get("status") or "error")
+    entry.setdefault(
+        "semantic_status",
+        "unverified" if status == "completed" else "not_applicable",
+    )
+    entry.setdefault(
+        "read_only", bool(getattr(child, "_delegate_read_only", False))
+    )
+    entry.setdefault("exit_reason", status)
+    return entry
+
+
 def _run_single_child(
     task_index: int,
     goal: str,
@@ -2275,24 +2352,29 @@ def _run_single_child(
             else:
                 _err = str(_timeout_exc)
 
-            return {
-                "task_index": task_index,
-                "status": "timeout" if is_timeout else "error",
-                "summary": None,
-                "error": _err,
-                "exit_reason": "timeout" if is_timeout else "error",
-                "api_calls": child_api_calls,
-                "duration_seconds": duration,
-                "timeout_seconds": child_timeout if is_timeout else None,
-                "timed_out_after_seconds": duration if is_timeout else None,
-                "timeout_phase": (
-                    "before_first_llm_call" if is_timeout and child_api_calls == 0
-                    else "after_llm_calls" if is_timeout
-                    else None
-                ),
-                "_child_role": getattr(child, "_delegate_role", None),
-                "diagnostic_path": diagnostic_path,
-            }
+            return _normalize_child_result(
+                {
+                    "task_index": task_index,
+                    "status": "timeout" if is_timeout else "error",
+                    "summary": None,
+                    "error": _err,
+                    "exit_reason": "timeout" if is_timeout else "error",
+                    "api_calls": child_api_calls,
+                    "duration_seconds": duration,
+                    "timeout_seconds": child_timeout if is_timeout else None,
+                    "timed_out_after_seconds": duration if is_timeout else None,
+                    "timeout_phase": (
+                        "before_first_llm_call"
+                        if is_timeout and child_api_calls == 0
+                        else "after_llm_calls"
+                        if is_timeout
+                        else None
+                    ),
+                    "_child_role": getattr(child, "_delegate_role", None),
+                    "diagnostic_path": diagnostic_path,
+                },
+                child,
+            )
         finally:
             # Shut down executor without waiting — if the child thread
             # is stuck on blocking I/O, wait=True would hang forever.
@@ -2319,12 +2401,37 @@ def _run_single_child(
         # it instead of silently accepting zero-content "success".
         _empty_sentinel = summary.strip() == "(empty)"
 
+        messages = result.get("messages") or []
+        _unfinished_intent = False
+        if summary and not interrupted and isinstance(messages, list):
+            try:
+                from agent.agent_runtime_helpers import (
+                    looks_like_codex_intermediate_ack,
+                )
+
+                _unfinished_intent = looks_like_codex_intermediate_ack(
+                    child,
+                    goal,
+                    summary,
+                    messages,
+                    require_workspace=False,
+                    require_no_tools=False,
+                )
+            except Exception:
+                logger.debug(
+                    "Subagent final intent classification failed",
+                    exc_info=True,
+                )
+
         if interrupted:
             status = "interrupted"
+        elif _unfinished_intent:
+            status = "failed"
         elif summary and not _empty_sentinel:
-            # A summary means the subagent produced usable output.
-            # exit_reason ("completed" vs "max_iterations") already
-            # tells the parent *how* the task ended.
+            # ``completed`` is a mechanical lifecycle state: the child ended
+            # with a non-empty handoff.  It is deliberately NOT a semantic
+            # endorsement of the summary's claims or deliverables; the parent
+            # must verify those independently (surfaced via semantic_status).
             status = "completed"
         else:
             status = "failed"
@@ -2333,7 +2440,6 @@ def _run_single_child(
         # Uses tool_call_id to correctly pair parallel tool calls with results.
         tool_trace: list[Dict[str, Any]] = []
         trace_by_id: Dict[str, Dict[str, Any]] = {}
-        messages = result.get("messages") or []
         if isinstance(messages, list):
             for msg in messages:
                 if not isinstance(msg, dict):
@@ -2370,6 +2476,8 @@ def _run_single_child(
         # Determine exit reason
         if interrupted:
             exit_reason = "interrupted"
+        elif _unfinished_intent:
+            exit_reason = "incomplete_intent"
         elif completed:
             exit_reason = "completed"
         else:
@@ -2383,6 +2491,10 @@ def _run_single_child(
         entry: Dict[str, Any] = {
             "task_index": task_index,
             "status": status,
+            "semantic_status": (
+                "unverified" if status == "completed" else "not_applicable"
+            ),
+            "read_only": bool(getattr(child, "_delegate_read_only", False)),
             "summary": summary,
             "api_calls": api_calls,
             "duration_seconds": duration,
@@ -2416,7 +2528,15 @@ def _run_single_child(
             ),
         }
         if status == "failed":
-            entry["error"] = result.get("error", "Subagent did not produce a response.")
+            if _unfinished_intent:
+                entry["error"] = (
+                    "Subagent announced another action instead of delivering "
+                    "the requested result."
+                )
+            else:
+                entry["error"] = result.get(
+                    "error", "Subagent did not produce a response."
+                )
 
         # Cross-agent file-state reminder.  If this subagent wrote any
         # files the parent had already read, surface it so the parent
@@ -2528,15 +2648,18 @@ def _run_single_child(
                 )
             except Exception as e:
                 logger.debug("Progress callback failure relay failed: %s", e)
-        return {
-            "task_index": task_index,
-            "status": "error",
-            "summary": None,
-            "error": str(exc),
-            "api_calls": 0,
-            "duration_seconds": duration,
-            "_child_role": getattr(child, "_delegate_role", None),
-        }
+        return _normalize_child_result(
+            {
+                "task_index": task_index,
+                "status": "error",
+                "summary": None,
+                "error": str(exc),
+                "api_calls": 0,
+                "duration_seconds": duration,
+                "_child_role": getattr(child, "_delegate_role", None),
+            },
+            child,
+        )
 
     finally:
         # Stop the heartbeat thread so it doesn't keep touching parent activity
@@ -2653,8 +2776,12 @@ def _finalize_child_results(
 ) -> None:
     """Apply host-owned summary, memory, hook, and cost contracts once."""
     with _parent_finalization_lock(parent_agent):
-        _apply_summary_budget(results, parent_agent)
         child_by_index = {index: child for index, _task, child in children}
+        for entry in results:
+            _normalize_child_result(
+                entry, child_by_index.get(entry.get("task_index", -1))
+            )
+        _apply_summary_budget(results, parent_agent)
 
         if parent_agent and getattr(parent_agent, "_memory_manager", None):
             for entry in results:
@@ -2781,6 +2908,7 @@ def delegate_task(
     tasks: Optional[List[Dict[str, Any]]] = None,
     max_iterations: Optional[int] = None,
     role: Optional[str] = None,
+    read_only: Optional[bool] = None,
     background: Optional[bool] = None,
     parent_agent=None,
 ) -> str:
@@ -2810,8 +2938,10 @@ def delegate_task(
             "(`p` in /agents) or the `delegation.pause` RPC before retrying."
         )
 
-    # Normalise the top-level role once; per-task overrides re-normalise.
+    # Normalise the top-level role and read-only default once; per-task
+    # overrides are resolved below.
     top_role = _normalize_role(role)
+    top_read_only = is_truthy_value(read_only, default=False)
 
     # Background (async) delegation now applies to BOTH single tasks and
     # batches. A batch is dispatched as ONE async unit: the whole fan-out runs
@@ -2880,7 +3010,12 @@ def delegate_task(
             )
         task_list = tasks
     elif goal and isinstance(goal, str) and goal.strip():
-        task_list = [{"goal": goal, "context": context, "role": top_role}]
+        task_list = [{
+            "goal": goal,
+            "context": context,
+            "role": top_role,
+            "read_only": top_read_only,
+        }]
     else:
         return tool_error("Provide either 'goal' (single task) or 'tasks' (batch).")
 
@@ -2937,9 +3072,13 @@ def delegate_task(
     # subagent-lifecycle API).
     children = []
     for i, t in enumerate(task_list):
-        # Per-task role beats top-level; normalise again so unknown
-        # per-task values warn and degrade to leaf uniformly.
+        # Per-task role and read-only values beat top-level defaults.
         effective_role = _normalize_role(t.get("role") or top_role)
+        effective_read_only = (
+            is_truthy_value(t.get("read_only"), default=False)
+            if "read_only" in t
+            else top_read_only
+        )
         child = _build_child_preserving_parent_tools(
             task_index=i,
             goal=t["goal"],
@@ -2960,6 +3099,7 @@ def delegate_task(
             override_acp_command=creds.get("command"),
             override_acp_args=creds.get("args"),
             role=effective_role,
+            read_only=effective_read_only,
         )
         # Tee the child's progress events into its live transcript log.
         # wrap_progress_callback preserves the inner callback contract
@@ -3744,6 +3884,13 @@ def _build_top_level_description() -> str:
         "subagent to return a verifiable handle (URL, ID, absolute path, HTTP "
         "status) and verify it yourself — fetch the URL, stat the file, read "
         "back the content — before telling the user the operation succeeded.\n"
+        "- Result status='completed' is only a mechanical lifecycle signal: "
+        "the child returned a non-empty handoff. It does NOT mean the claims, "
+        "artifacts, or task outcome were semantically verified; completed "
+        "entries therefore carry semantic_status='unverified'.\n"
+        "- Pass read_only=true for audits/research that must not mutate state. "
+        "This is runtime-enforced with an exact tool-name allowlist, blocks "
+        "dual-use execution/deferred tools, and forces the child to leaf role.\n"
         "- Leaf subagents (role='leaf', the default) CANNOT call: "
         "delegate_task, clarify, memory, send_message.\n"
         "- Orchestrator subagents (role='orchestrator') retain "
@@ -3881,6 +4028,13 @@ DELEGATE_TASK_SCHEMA = {
                             "enum": ["leaf", "orchestrator"],
                             "description": "Per-task role override. See top-level 'role' for semantics.",
                         },
+                        "read_only": {
+                            "type": "boolean",
+                            "description": (
+                                "Per-task runtime-enforced read-only mode. "
+                                "Overrides the top-level value."
+                            ),
+                        },
                     },
                     "required": ["goal"],
                 },
@@ -3893,6 +4047,14 @@ DELEGATE_TASK_SCHEMA = {
                 "type": "string",
                 "enum": ["leaf", "orchestrator"],
                 "description": "(rebuilt at get_definitions() time)",
+            },
+            "read_only": {
+                "type": "boolean",
+                "description": (
+                    "Runtime-enforced read-only mode. The child receives an "
+                    "exact allowlist of read-only tools and is forced to leaf "
+                    "role. Per-task values override this batch default."
+                ),
             },
             "background": {
                 "type": "boolean",
@@ -3965,6 +4127,7 @@ registry.register(
         tasks=_strip_model_hidden_task_fields(args.get("tasks")),
         max_iterations=args.get("max_iterations"),
         role=args.get("role"),
+        read_only=args.get("read_only"),
         background=_model_background_value(args, kw.get("parent_agent")),
         parent_agent=kw.get("parent_agent"),
     ),
