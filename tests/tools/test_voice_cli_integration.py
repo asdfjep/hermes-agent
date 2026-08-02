@@ -180,6 +180,39 @@ class TestVoiceBeepConfigReal:
         recorder.start.assert_called_once()
         mock_beep.assert_not_called()
 
+    @patch("cli._cprint")
+    @patch("cli.threading.Thread")
+    @patch("tools.voice_mode.play_beep")
+    @patch("tools.voice_mode.create_audio_recorder")
+    @patch(
+        "tools.voice_mode.check_voice_requirements",
+        return_value={
+            "available": True,
+            "audio_available": True,
+            "stt_available": True,
+            "details": "OK",
+            "missing_packages": [],
+        },
+    )
+    @patch(
+        "hermes_cli.config.load_config",
+        return_value={
+            "voice": {"beep_enabled": True},
+            "wake_word": {"duplex_output_device": "jabra_bluetooth"},
+        },
+    )
+    def test_wake_recording_warms_duplex_output_before_first_beep(
+        self, _cfg, _req, mock_create, mock_beep, mock_thread, _cp
+    ):
+        recorder = MagicMock(supports_silence_autostop=True)
+        mock_create.return_value = recorder
+        mock_thread.return_value = MagicMock(start=MagicMock())
+
+        cli = _make_voice_cli(_wake_suspended=True)
+        cli._voice_start_recording()
+
+        mock_beep.assert_called_once_with(frequency=880, count=1, pre_roll=0.25)
+
 
 class TestMaxRecordingSecondsConfigReal:
     """voice.max_recording_seconds must reach the recorder from config.
@@ -322,6 +355,68 @@ class TestVoiceStopAndTranscribeReal:
         assert cli._pending_input.empty()
 
     @patch("cli._cprint")
+    @patch("tools.voice_mode.play_beep")
+    def test_wake_turn_without_speech_releases_capture_device(self, _beep, _cp):
+        recorder = MagicMock()
+        recorder.stop.return_value = None
+        cli = _make_voice_cli(
+            _voice_recording=True,
+            _voice_recorder=recorder,
+            _wake_suspended=True,
+        )
+
+        cli._voice_stop_and_transcribe()
+
+        recorder.shutdown.assert_called_once_with()
+        assert cli._voice_recorder is None
+        assert cli._pending_input.empty()
+
+    @pytest.mark.parametrize("continuous", [False, True])
+    def test_wake_turn_releases_capture_device_before_transcription(self, continuous):
+        events = []
+        recorder = MagicMock()
+        recorder.stop.return_value = "/tmp/test.wav"
+        recorder.shutdown.side_effect = lambda: events.append("shutdown")
+        cli = _make_voice_cli(
+            _voice_recording=True,
+            _voice_recorder=recorder,
+            _voice_continuous=continuous,
+            _wake_suspended=True,
+        )
+
+        def transcribe(*_args, **_kwargs):
+            events.append("transcribe")
+            return {"success": True, "transcript": "hello world"}
+
+        with patch("cli._cprint"), \
+             patch("cli.os.path.isfile", return_value=False), \
+             patch("hermes_cli.config.load_config", return_value={"stt": {}}), \
+             patch("tools.voice_mode.play_beep"), \
+             patch("tools.voice_mode.transcribe_recording",
+                   side_effect=transcribe) as mock_transcribe:
+            cli._voice_stop_and_transcribe()
+
+        assert events == ["shutdown", "transcribe"]
+        assert cli._voice_recorder is None
+        mock_transcribe.assert_called_once_with("/tmp/test.wav", model=None)
+
+    @patch("cli._cprint")
+    def test_wake_turn_releases_capture_device_when_stop_fails(self, _cp):
+        recorder = MagicMock()
+        recorder.stop.side_effect = RuntimeError("wav write failed")
+        cli = _make_voice_cli(
+            _voice_recording=True,
+            _voice_recorder=recorder,
+            _wake_suspended=True,
+        )
+
+        cli._voice_stop_and_transcribe()
+
+        recorder.shutdown.assert_called_once_with()
+        assert cli._voice_recorder is None
+        assert cli._voice_processing is False
+
+    @patch("cli._cprint")
     @patch("cli.os.unlink")
     @patch("cli.os.path.isfile", return_value=True)
     @patch("hermes_cli.config.load_config", return_value={"stt": {}})
@@ -341,6 +436,8 @@ class TestVoiceStopAndTranscribeReal:
         from cli import _VoiceInputMessage
         assert isinstance(queued, _VoiceInputMessage)
         assert str(queued) == "hello world"
+        recorder.shutdown.assert_not_called()
+        assert cli._voice_recorder is recorder
 
 
     def test_non_local_stt_keeps_generic_transcribing_status(self):

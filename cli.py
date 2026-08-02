@@ -12109,10 +12109,14 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         # continuous recording falls back to the documented defaults
         # instead of crashing on ``.get()``.
         voice_cfg: dict = {}
+        wake_cfg: dict = {}
         try:
             from hermes_cli.config import load_config
-            _cfg = load_config().get("voice")
+            _full_cfg = load_config()
+            _cfg = _full_cfg.get("voice")
             voice_cfg = _cfg if isinstance(_cfg, dict) else {}
+            _wake_cfg = _full_cfg.get("wake_word")
+            wake_cfg = _wake_cfg if isinstance(_wake_cfg, dict) else {}
         except Exception:
             pass
 
@@ -12171,7 +12175,16 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         if self._voice_beeps_enabled():
             try:
                 from tools.voice_mode import play_beep
-                play_beep(frequency=880, count=1)
+                if (
+                    getattr(self, "_wake_suspended", False)
+                    and wake_cfg.get("duplex_output_device") is not None
+                ):
+                    # A newly reopened HFP sink can discard the first short
+                    # buffer while SCO starts. Warm it with silence so the
+                    # actual wake cue remains audible.
+                    play_beep(frequency=880, count=1, pre_roll=0.25)
+                else:
+                    play_beep(frequency=880, count=1)
             except Exception:
                 pass
 
@@ -12263,7 +12276,25 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             if self._voice_recorder is None:
                 return
 
-            wav_path = self._voice_recorder.stop()
+            recorder = self._voice_recorder
+            release_for_wake = getattr(self, "_wake_suspended", False)
+            try:
+                wav_path = recorder.stop()
+            finally:
+                # A wake-triggered capture hands the device to another owner:
+                # the wake listener after a single-turn command, or a
+                # full-duplex/follow-up recorder in continuous conversation.
+                # AudioRecorder.stop() deliberately keeps its stream alive for
+                # ordinary voice mode, but no wake hand-off can reopen an
+                # exclusive device while that stream still owns it. Release it
+                # before transcription, including when stop() itself fails.
+                if release_for_wake:
+                    try:
+                        recorder.shutdown()
+                    except Exception:
+                        pass
+                    if self._voice_recorder is recorder:
+                        self._voice_recorder = None
 
             # Audio cue: double beep after stream stopped (no CoreAudio conflict)
             if self._voice_beeps_enabled():
