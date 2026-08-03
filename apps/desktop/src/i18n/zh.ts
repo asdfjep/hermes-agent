@@ -805,6 +805,7 @@ export const zh: Translations = {
     quickEntry: {
       enabledTitle: '快速输入',
       enabledDesc: '用全局快捷键在任何地方唤出一个小输入框，无需打开 Hermes 即可发送提示。',
+      commandOrControl: 'Command 或 Control',
       shortcutTitle: '快速输入快捷键',
       shortcutDesc: '至少需要一个修饰键，例如 Command 或 Control + Shift + Space。',
       active: '快捷键已生效。',
