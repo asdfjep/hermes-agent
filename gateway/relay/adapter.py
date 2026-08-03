@@ -890,7 +890,7 @@ class RelayAdapter(BasePlatformAdapter):
                 error=f"relay does not front platform {platform_value}",
             )
         if self._transport is None:
-            return SendResult(success=False, error="no transport")
+            return SendResult(success=False, error="no transport", retryable=True)
         result = await self._transport.send_outbound(
             {
                 "op": "send",
@@ -906,6 +906,7 @@ class RelayAdapter(BasePlatformAdapter):
             message_id=result.get("message_id"),
             error=result.get("error"),
             raw_response=result,
+            retryable=bool(result.get("retryable")),
         )
 
     async def send(
@@ -926,7 +927,7 @@ class RelayAdapter(BasePlatformAdapter):
                 metadata=send_metadata or None,
             )
         if self._transport is None:
-            return SendResult(success=False, error="no transport")
+            return SendResult(success=False, error="no transport", retryable=True)
         # Native _resolve_thread_ts parity: a Slack DM reply must post flat at
         # the DM root, not threaded under the triggering message. One shared
         # helper resolves the anchor for EVERY egress lane (see
@@ -969,6 +970,7 @@ class RelayAdapter(BasePlatformAdapter):
             success=bool(result.get("success")),
             message_id=result.get("message_id"),
             error=result.get("error"),
+            retryable=bool(result.get("retryable")),
         )
 
     def auto_thread_info_for_chat(

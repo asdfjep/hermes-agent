@@ -1,5 +1,7 @@
 """RelayAdapter capability-advertisement tests (relay Phase 1, Task 1.1)."""
 
+from typing import Any, cast
+
 import pytest
 
 from gateway.config import Platform, PlatformConfig
@@ -92,6 +94,42 @@ class _CaptureTransport:
         self.sent = action
         self.sent_platform = platform
         return {"success": True, "message_id": "m1"}
+
+
+class _RetryableTransport(_CaptureTransport):
+    def __init__(self):
+        super().__init__()
+        self._identities = [("slack", "bot-1")]
+
+    async def send_outbound(self, action, *, platform=None):
+        self.sent = action
+        self.sent_platform = platform
+        return {
+            "success": False,
+            "error": "relay transport not connected",
+            "retryable": True,
+        }
+
+
+@pytest.mark.asyncio
+async def test_send_for_platform_preserves_transport_retryability():
+    transport = _RetryableTransport()
+    adapter = RelayAdapter(
+        PlatformConfig(),
+        make_desc(platform="slack"),
+        transport=cast(Any, transport),
+    )
+
+    result = await adapter.send_for_platform(
+        Platform.SLACK,
+        "D123",
+        "restart complete",
+    )
+
+    assert result.success is False
+    assert result.error == "relay transport not connected"
+    assert result.retryable is True
+    assert result.raw_response["retryable"] is True
 
 
 def _make_event(chat_id="chan-1", scope_id="scope-9"):
