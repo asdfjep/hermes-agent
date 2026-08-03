@@ -95,6 +95,30 @@ class TestMultiPathRecovery:
         assert "a.py" in blob
 
 
+class TestFilesTargetGlobHints:
+    def test_dot_pattern_lists_all_visible_files_with_warning(self, proj):
+        r = json.loads(search_tool(".", path=str(proj / "proj"), target="files", task_id="t-files"))
+        assert r["total_count"] == 2
+        blob = json.dumps(r)
+        assert "a.py" in blob and "b.py" in blob
+        assert "interpreted '.' as '*'" in r.get("warning", "")
+
+    def test_bare_literal_zero_match_gets_glob_hint(self, proj):
+        r = json.loads(
+            search_tool("token_alpha", path=str(proj / "proj"), target="files", task_id="t-files")
+        )
+        assert r["total_count"] == 0
+        warning = r.get("warning", "")
+        assert "target='files' uses glob syntax" in warning
+        assert "*token_alpha*" in warning
+        assert "*.md" in warning
+
+    def test_matching_glob_keeps_warning_clear(self, proj):
+        r = json.loads(search_tool("*.py", path=str(proj / "proj"), target="files", task_id="t-files"))
+        assert r["total_count"] == 2
+        assert "warning" not in r
+
+
 class TestZeroMatchProbeEngineParity:
     """The hint must be attached on BOTH search engines' code paths.
 

@@ -2265,6 +2265,43 @@ class ShellFileOperations(FileOperations):
         merged.warning = note
         return merged
 
+    def _normalize_file_search_pattern(self, pattern: str) -> tuple[str, Optional[str]]:
+        """Normalize common non-glob shortcuts for ``target='files'``."""
+        stripped = pattern.strip()
+        if stripped == ".":
+            return (
+                "*",
+                "target='files' expects a glob; interpreted '.' as '*' to list "
+                "all visible files. Use '*.md' to filter by extension or "
+                "'*name*' to match a substring.",
+            )
+        return pattern, None
+
+    def _zero_file_match_probe(self, pattern: str) -> Optional[str]:
+        """Return a hint for suspicious 0-match file searches, or None."""
+        stripped = pattern.strip()
+        if not stripped or "/" in stripped:
+            return None
+        if stripped == ".*":
+            return (
+                "0 file matches. target='files' uses glob syntax for visible "
+                "files; use '*' to list all visible files or '*.md' to filter "
+                "by extension."
+            )
+        if re.search(r"[(){}+^$|\\]", stripped):
+            return (
+                f"0 file matches for pattern {pattern!r}. target='files' uses "
+                "glob syntax, not regex. Use '*' wildcards such as '*.md' or "
+                "'*config*'."
+            )
+        if not any(ch in stripped for ch in "*?["):
+            return (
+                f"0 file matches for pattern {pattern!r}. target='files' uses "
+                "glob syntax. Try '*' to list all visible files, '*.md' to "
+                f"filter by extension, or '*{stripped}*' to match a substring."
+            )
+        return None
+
     def _zero_match_probe(self, pattern: str, path: str,
                           file_glob: Optional[str]) -> Optional[str]:
         """Return a hint for a 0-match content search, or None.
@@ -2341,6 +2378,9 @@ class ShellFileOperations(FileOperations):
 
     def _search_files(self, pattern: str, path: str, limit: int, offset: int) -> SearchResult:
         """Search for files by name pattern (glob-like)."""
+        original_pattern = pattern
+        pattern, pattern_warning = self._normalize_file_search_pattern(pattern)
+
         # Auto-prepend **/ for recursive search if not already present
         if not pattern.startswith('**/') and '/' not in pattern:
             search_pattern = pattern
@@ -2357,73 +2397,91 @@ class ShellFileOperations(FileOperations):
         # default, and has parallel directory traversal (~200x faster than
         # find on wide trees).  Mirrors _search_content which already uses rg.
         if self._has_command('rg'):
-            return self._search_files_rg(search_pattern, path, limit, offset)
-
-        # Fallback: find (slower, no .gitignore awareness)
-        if not self._has_command('find'):
-            return SearchResult(
+            result = self._search_files_rg(search_pattern, path, limit, offset)
+        elif not self._has_command('find'):
+            # Fallback: find (slower, no .gitignore awareness)
+            result = SearchResult(
                 error="File search requires 'rg' (ripgrep) or 'find'. "
                       "Install ripgrep for best results: "
                       "https://github.com/BurntSushi/ripgrep#installation"
             )
+        else:
+            # Exclude hidden directories (matching ripgrep's default behavior).
+            hidden_exclude = "-not -path '*/.*'" if not has_hidden_path_ancestor else ""
+            hidden_filter_expr = f" {hidden_exclude}" if hidden_exclude else ""
 
-        # Exclude hidden directories (matching ripgrep's default behavior).
-        hidden_exclude = "-not -path '*/.*'" if not has_hidden_path_ancestor else ""
-        hidden_filter_expr = f" {hidden_exclude}" if hidden_exclude else ""
+            # Use shell pagination for standard roots. For hidden roots, gather full
+            # output so we can re-apply hidden-descendant filtering while allowing
+            # explicit hidden-root searches.
+            pagination_expr = ""
+            if not has_hidden_path_ancestor:
+                pagination_expr = f" | tail -n +{offset + 1} | head -n {limit}"
 
-        # Use shell pagination for standard roots. For hidden roots, gather full
-        # output so we can re-apply hidden-descendant filtering while allowing
-        # explicit hidden-root searches.
-        pagination_expr = ""
-        if not has_hidden_path_ancestor:
-            pagination_expr = f" | tail -n +{offset + 1} | head -n {limit}"
+            cmd = (
+                f"find {self._escape_shell_arg(path)}{hidden_filter_expr} -type f "
+                f"-name {self._escape_shell_arg(search_pattern)} "
+                f"-printf '%T@ %p\\n' 2>/dev/null | sort -rn{pagination_expr}"
+            )
 
-        cmd = f"find {self._escape_shell_arg(path)}{hidden_filter_expr} -type f -name {self._escape_shell_arg(search_pattern)} " \
-              f"-printf '%T@ %p\\n' 2>/dev/null | sort -rn{pagination_expr}"
-
-        result = self._exec(cmd, timeout=60)
-        stdout, limit_reason = _search_stdout_and_limit(result)
-
-        if not stdout.strip() and not limit_reason:
-            # Try without -printf (BSD find compatibility -- macOS)
-            cmd_simple = f"find {self._escape_shell_arg(path)}{hidden_filter_expr} -type f -name {self._escape_shell_arg(search_pattern)} " \
-                        f"2>/dev/null | sort -rn{pagination_expr}"
-            result = self._exec(cmd_simple, timeout=60)
+            result = self._exec(cmd, timeout=60)
             stdout, limit_reason = _search_stdout_and_limit(result)
 
-        files = []
-        for line in stdout.strip().split('\n'):
-            if not line:
-                continue
-            parts = line.split(' ', 1)
-            if len(parts) == 2 and parts[0].replace('.', '').isdigit():
-                files.append(parts[1])
-            else:
-                files.append(line)
+            if not stdout.strip() and not limit_reason:
+                # Try without -printf (BSD find compatibility -- macOS)
+                cmd_simple = (
+                    f"find {self._escape_shell_arg(path)}{hidden_filter_expr} -type f "
+                    f"-name {self._escape_shell_arg(search_pattern)} "
+                    f"2>/dev/null | sort -rn{pagination_expr}"
+                )
+                result = self._exec(cmd_simple, timeout=60)
+                stdout, limit_reason = _search_stdout_and_limit(result)
 
-        # For explicit hidden roots, find's path-based filtering excludes every
-        # file under the hidden path. Apply descendant filtering after command
-        # execution so only the explicit root ancestry is bypassed.
-        if has_hidden_path_ancestor:
-            normalized_root = search_root.resolve()
-            filtered_files = []
-            for file_path in files:
-                try:
-                    rel_parts = Path(file_path).resolve().relative_to(normalized_root).parts
-                except ValueError:
-                    rel_parts = Path(file_path).parts
-                if any(part not in {".", ".."} and part.startswith(".") for part in rel_parts):
+            files = []
+            for line in stdout.strip().split('\n'):
+                if not line:
                     continue
-                filtered_files.append(file_path)
-            files = filtered_files[offset:offset + limit]
-        # pagination for standard roots is already applied in shell
+                parts = line.split(' ', 1)
+                if len(parts) == 2 and parts[0].replace('.', '').isdigit():
+                    files.append(parts[1])
+                else:
+                    files.append(line)
 
-        return SearchResult(
-            files=files,
-            total_count=len(files),
-            truncated=bool(limit_reason),
-            limit_reason=limit_reason,
-        )
+            # For explicit hidden roots, find's path-based filtering excludes every
+            # file under the hidden path. Apply descendant filtering after command
+            # execution so only the explicit root ancestry is bypassed.
+            if has_hidden_path_ancestor:
+                normalized_root = search_root.resolve()
+                filtered_files = []
+                for file_path in files:
+                    try:
+                        rel_parts = Path(file_path).resolve().relative_to(normalized_root).parts
+                    except ValueError:
+                        rel_parts = Path(file_path).parts
+                    if any(part not in {".", ".."} and part.startswith(".") for part in rel_parts):
+                        continue
+                    filtered_files.append(file_path)
+                files = filtered_files[offset:offset + limit]
+            # pagination for standard roots is already applied in shell
+
+            result = SearchResult(
+                files=files,
+                total_count=len(files),
+                truncated=bool(limit_reason),
+                limit_reason=limit_reason,
+            )
+
+        if pattern_warning:
+            result.warning = (
+                pattern_warning if not result.warning else f"{result.warning} {pattern_warning}"
+            )
+
+        if (not pattern_warning and not result.error and result.total_count == 0
+                and not result.files):
+            hint = self._zero_file_match_probe(original_pattern)
+            if hint:
+                result.warning = hint if not result.warning else f"{result.warning} {hint}"
+
+        return result
 
     def _search_files_rg(self, pattern: str, path: str, limit: int, offset: int) -> SearchResult:
         """Search for files by name using ripgrep's --files mode.
