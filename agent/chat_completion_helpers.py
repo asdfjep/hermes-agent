@@ -1838,13 +1838,18 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
             fb_provider == "anthropic"
             or fb_base_url.rstrip("/").lower().endswith("/anthropic")
             or base_url_hostname(fb_base_url) == "api.anthropic.com"
+            or (
+                base_url_hostname(fb_base_url) == "api.kimi.com"
+                and "/coding" in fb_base_url.lower()
+            )
         ):
             # Custom providers (e.g. cron-anthropic) point at the native
-            # api.anthropic.com host with no "/anthropic" path suffix, so the
-            # name/suffix checks above miss them and they default to
-            # chat_completions → POST /v1/chat/completions → 404. Match the
-            # host the same way determine_api_mode() and _detect_api_mode_for_url()
-            # do on the primary path. (#32243, #49247)
+            # api.anthropic.com host with no "/anthropic" path suffix, and
+            # Kimi Coding Plan uses an Anthropic Messages-only /coding route.
+            # Match the host/path the same way determine_api_mode() and
+            # _detect_api_mode_for_url() do on the primary path so fallback
+            # activation cannot drift onto chat_completions → 404. (#32243,
+            # #49247, #77256)
             fb_api_mode = "anthropic_messages"
         elif _fb_is_azure:
             # Azure OpenAI serves gpt-5.x on /chat/completions — does NOT
