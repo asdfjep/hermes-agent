@@ -2783,6 +2783,8 @@ def delegate_task(
     max_iterations: Optional[int] = None,
     role: Optional[str] = None,
     background: Optional[bool] = None,
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
     parent_agent=None,
 ) -> str:
     """
@@ -2796,6 +2798,14 @@ def delegate_task(
     'leaf' (default) cannot; 'orchestrator' retains the delegation
     toolset and can spawn its own workers, bounded by
     delegation.max_spawn_depth.  Per-task role beats the top-level one.
+
+    Per-call model/provider override the delegation config for this call
+    only (skills use this to force a stronger model for heavy work):
+      - model: model id the children run on (e.g. "gpt-5.6-luna")
+      - provider: provider name (e.g. "openai-codex"); resolves full
+        credentials via the same runtime provider system as CLI startup
+      - tasks[] items may also carry their own model/provider, which
+        beat the top-level values for that task
 
     Returns JSON with results array, one entry per task.
     """
@@ -2856,9 +2866,9 @@ def delegate_task(
     # When delegation.provider is configured, this resolves the full credential
     # bundle (base_url, api_key, api_mode) via the same runtime provider system
     # used by CLI/gateway startup.  When unconfigured, returns None values so
-    # children inherit from the parent.
+    # children inherit from the parent.  Per-call model/provider beat config.
     try:
-        creds = _resolve_delegation_credentials(cfg, parent_agent)
+        creds = _resolve_delegation_credentials(cfg, parent_agent, model=model, provider=provider)
     except ValueError as exc:
         return tool_error(str(exc))
 
@@ -2941,6 +2951,19 @@ def delegate_task(
         # Per-task role beats top-level; normalise again so unknown
         # per-task values warn and degrade to leaf uniformly.
         effective_role = _normalize_role(t.get("role") or top_role)
+        # Per-task model/provider beat the top-level per-call values (which
+        # already beat delegation config). Only re-resolve credentials when
+        # the task actually overrides — otherwise reuse the top-level bundle.
+        task_model = t.get("model") or model
+        task_provider = t.get("provider") or provider
+        task_creds = creds
+        if task_model != model or task_provider != provider:
+            try:
+                task_creds = _resolve_delegation_credentials(
+                    cfg, parent_agent, model=task_model, provider=task_provider
+                )
+            except ValueError as exc:
+                return tool_error(f"task[{i}] {exc}")
         child = _build_child_preserving_parent_tools(
             task_index=i,
             goal=t["goal"],
@@ -2948,18 +2971,18 @@ def delegate_task(
             # Subagents always inherit the parent's toolsets; the model
             # cannot choose or narrow them (no model-facing toolsets arg).
             toolsets=None,
-            model=creds["model"],
+            model=task_creds["model"],
             max_iterations=effective_max_iter,
             task_count=n_tasks,
             parent_agent=parent_agent,
-            override_provider=creds["provider"],
-            override_base_url=creds["base_url"],
-            override_api_key=creds["api_key"],
-            override_api_mode=creds["api_mode"],
-            override_request_overrides=creds.get("request_overrides"),
-            override_max_tokens=creds.get("max_output_tokens"),
-            override_acp_command=creds.get("command"),
-            override_acp_args=creds.get("args"),
+            override_provider=task_creds["provider"],
+            override_base_url=task_creds["base_url"],
+            override_api_key=task_creds["api_key"],
+            override_api_mode=task_creds["api_mode"],
+            override_request_overrides=task_creds.get("request_overrides"),
+            override_max_tokens=task_creds.get("max_output_tokens"),
+            override_acp_command=task_creds.get("command"),
+            override_acp_args=task_creds.get("args"),
             role=effective_role,
         )
         # Tee the child's progress events into its live transcript log.
@@ -3476,7 +3499,9 @@ def _resolve_child_credential_pool(
     return None
 
 
-def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
+def _resolve_delegation_credentials(
+    cfg: dict, parent_agent, model: Optional[str] = None, provider: Optional[str] = None
+) -> dict:
     """Resolve credentials for subagent delegation.
 
     If ``delegation.base_url`` is configured, subagents use that direct
@@ -3495,10 +3520,15 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
     If neither base_url nor provider is configured, returns None values so the
     child inherits everything from the parent agent.
 
+    Per-call ``model`` / ``provider`` arguments override the delegation config
+    for this call only (a skill can force a stronger model without mutating
+    config.yaml). When only one of the two is given, the other falls back to
+    the delegation config, then to parent inherit.
+
     Raises ValueError with a user-friendly message on credential failure.
     """
-    configured_model = str(cfg.get("model") or "").strip() or None
-    configured_provider = str(cfg.get("provider") or "").strip() or None
+    configured_model = model or str(cfg.get("model") or "").strip() or None
+    configured_provider = provider or str(cfg.get("provider") or "").strip() or None
     configured_base_url = str(cfg.get("base_url") or "").strip() or None
     configured_api_key = str(cfg.get("api_key") or "").strip() or None
     configured_api_mode = str(cfg.get("api_mode") or "").strip().lower() or None
@@ -3691,7 +3721,9 @@ def _build_top_level_description() -> str:
         "memory, send_message, or cronjob; orchestrators regain only "
         "delegate_task.\n"
         "- Children inherit the parent model and fallback chain unless pinned "
-        "globally via delegation.provider / delegation.model in config.yaml. "
+        "globally via delegation.provider / delegation.model in config.yaml, "
+        "or per-call via this tool's model/provider parameters (per-task "
+        "model/provider in the tasks array beat the top-level ones). "
         "Results are returned as an array, one entry per task."
     )
 
@@ -3814,6 +3846,22 @@ DELEGATE_TASK_SCHEMA = {
                             "type": "string",
                             "description": "Task-specific context",
                         },
+                        "model": {
+                            "type": "string",
+                            "description": (
+                                "Optional per-task model override (beats the top-level "
+                                "model). Skills use this to force a stronger model for "
+                                "one heavy task without touching global config."
+                            ),
+                        },
+                        "provider": {
+                            "type": "string",
+                            "description": (
+                                "Optional per-task provider override (beats the "
+                                "top-level provider). Resolves full credentials via the "
+                                "runtime provider system."
+                            ),
+                        },
                         "role": {
                             "type": "string",
                             "enum": ["leaf", "orchestrator"],
@@ -3831,6 +3879,22 @@ DELEGATE_TASK_SCHEMA = {
                 "type": "string",
                 "enum": ["leaf", "orchestrator"],
                 "description": "(rebuilt at get_definitions() time)",
+            },
+            "model": {
+                "type": "string",
+                "description": (
+                    "Optional model override for ALL children in this call. Beats "
+                    "delegation config for this call only; skills use it to force a "
+                    "stronger model for heavy work. Omit to inherit the parent model."
+                ),
+            },
+            "provider": {
+                "type": "string",
+                "description": (
+                    "Optional provider override for ALL children in this call. Beats "
+                    "delegation config for this call only; resolves full credentials "
+                    "via the runtime provider system. Omit to inherit the parent provider."
+                ),
             },
             "background": {
                 "type": "boolean",
@@ -3904,6 +3968,8 @@ registry.register(
         max_iterations=args.get("max_iterations"),
         role=args.get("role"),
         background=_model_background_value(args, kw.get("parent_agent")),
+        model=args.get("model"),
+        provider=args.get("provider"),
         parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,
