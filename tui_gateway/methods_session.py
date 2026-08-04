@@ -376,6 +376,10 @@ def _(rid, params: dict) -> dict:
     profile_resume_cwd = str(found.get("cwd") or "").strip() or _profile_configured_cwd(
         profile_home
     )
+    stored_attachment_roots = _stored_desktop_attachment_fallback_roots(
+        found,
+        profile_home=profile_home,
+    )
 
     def _reuse_live_payload(sid: str, session: dict) -> dict:
         payload = _live_session_payload(
@@ -436,6 +440,7 @@ def _(rid, params: dict) -> dict:
             close_on_disconnect=is_truthy_value(params.get("close_on_disconnect", False)),
             profile_home=profile_home,
             lazy=True,
+            desktop_attachment_fallback_roots=stored_attachment_roots,
         )
         if (live := _claim_or_reuse_live(sid, target, record, lease)) is not None:
             return _ok(rid, _reuse_live_payload(*live))
@@ -534,6 +539,7 @@ def _(rid, params: dict) -> dict:
             profile_home=profile_home,
             model_override=overrides.get("model_override"),
             resume_runtime_overrides=overrides or None,
+            desktop_attachment_fallback_roots=stored_attachment_roots,
         )
         if (live := _claim_or_reuse_live(sid, target, record, lease)) is not None:
             return _ok(rid, _reuse_live_payload(*live))
@@ -678,6 +684,7 @@ def _(rid, params: dict) -> dict:
                     cwd=profile_resume_cwd,
                     session_db=db,
                     source=source,
+                    desktop_attachment_fallback_roots=stored_attachment_roots,
                 )
             finally:
                 if init_home_token is not None:
@@ -2618,6 +2625,14 @@ def _(rid, params: dict) -> dict:
         source = _session_source(session)
         lease = None  # claimed lazily on the first turn (_ensure_active_session_slot)
         branch_name = params.get("name", "")
+        inherited_attachment_roots = [
+            str(root) for root in _desktop_attachment_allowed_file_roots(session)
+        ]
+        branch_model_config = {"_branched_from": old_key}
+        if inherited_attachment_roots:
+            branch_model_config[_DESKTOP_ATTACHMENT_ROOTS_CONFIG_KEY] = (
+                inherited_attachment_roots
+            )
         try:
             if branch_name:
                 title = branch_name
@@ -2637,7 +2652,7 @@ def _(rid, params: dict) -> dict:
                 # the parent live (no end_reason='branched'), so the legacy
                 # end_reason heuristic never matches it — the marker is the only
                 # thing that surfaces TUI branches. See issue #20856.
-                model_config={"_branched_from": old_key},
+                model_config=branch_model_config,
                 parent_session_id=old_key,
                 cwd=_session_cwd(session),
                 # The branch stays on its parent's profile. Explicit stamp (not
@@ -2720,6 +2735,7 @@ def _(rid, params: dict) -> dict:
                 session_db=branch_db,
                 source=source,
                 profile_home=parent_home,
+                desktop_attachment_fallback_roots=inherited_attachment_roots,
             )
         finally:
             if secret_token is not None:
