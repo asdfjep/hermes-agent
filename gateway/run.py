@@ -17992,6 +17992,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if _media_adapter:
                         await self._deliver_media_from_response(
                             response, event, _media_adapter,
+                            task_id=agent_result.get("task_id"),
                         )
                 # Streaming already delivered the body text, but the footer was
                 # intentionally held back (see the `not already_sent` gate above).
@@ -19090,6 +19091,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         response: str,
         event: MessageEvent,
         adapter,
+        task_id: Optional[str] = None,
     ) -> None:
         """Extract explicit MEDIA: tags from a response and deliver them.
 
@@ -19106,6 +19108,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         such paths into uploads after the fact sent files the model never
         asked to deliver (#20834). Only ``MEDIA:`` directives — the explicit
         attachment contract — trigger post-stream uploads.
+
+        ``task_id`` — the turn's own ``effective_task_id`` (#64889), when the
+        caller has it — lets Docker container→host path translation resolve
+        that turn's *own* environment via ``_active_environments[task_id]``
+        instead of degrading to mount-table-only, single-active-environment
+        translation. Callers that can't identify the producing task pass
+        ``None``, unchanged from before.
         """
         from pathlib import Path
         from urllib.parse import quote as _quote
@@ -19120,6 +19129,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             from gateway.platforms.base import BasePlatformAdapter, should_send_media_as_audio
 
             media_files, cleaned = adapter.extract_media(response)
+            # Docker terminal backend writes inside the container; remap container
+            # paths to host equivalents before the host-side path filter runs.
+            # With a real task_id (#64889), this resolves the turn's own
+            # environment directly; without one (task_id=None — a caller that
+            # can't identify the producing task), it degrades to
+            # mount-table-only, single-Docker-environment-only translation —
+            # see translate_docker_media_paths's own docstring.
+            media_files = BasePlatformAdapter.translate_docker_media_paths(media_files, task_id=task_id)
             media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
             # Do NOT deduplicate explicit MEDIA tags against prior turns here
             # (#73771). This rescan is already EXPLICIT-ONLY (see docstring):
@@ -19342,6 +19359,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if response:
                 media_files, response = adapter.extract_media(response)
                 from gateway.platforms.base import BasePlatformAdapter
+                media_files = BasePlatformAdapter.translate_docker_media_paths(media_files, task_id=task_id)
                 media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
                 images, text_content = adapter.extract_images(response)
 
