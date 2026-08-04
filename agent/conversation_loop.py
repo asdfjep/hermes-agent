@@ -4484,6 +4484,15 @@ def run_conversation(
                         else:
                             agent._buffer_status("⚠️ Rate limited — switching to fallback provider...")
                         if agent._try_activate_fallback(reason=classified.reason):
+                            # Refund the iteration consumed by the failed
+                            # API call so the fallback provider gets a fair
+                            # chance (#77305). Without this, a burst of 429s
+                            # deep in a long subagent run burns the budget
+                            # on provider failures before the fallback chain
+                            # gets a turn.
+                            agent.iteration_budget.refund()
+                            api_call_count -= 1
+                            agent._api_call_count = api_call_count
                             active_system_prompt = _sync_failover_system_message(
                                 agent, api_messages, active_system_prompt)
                             retry_count = 0
@@ -4517,6 +4526,12 @@ def run_conversation(
                         "switching to fallback provider..."
                     )
                     if agent._try_activate_fallback(reason=classified.reason):
+                        # Refund the iteration consumed by the failed auth
+                        # attempt so the fallback provider gets a fair turn
+                        # (#77305).
+                        agent.iteration_budget.refund()
+                        api_call_count -= 1
+                        agent._api_call_count = api_call_count
                         active_system_prompt = _sync_failover_system_message(
                             agent, api_messages, active_system_prompt)
                         retry_count = 0
@@ -5687,6 +5702,15 @@ def run_conversation(
         if response is None:
             _turn_exit_reason = "all_retries_exhausted_no_response"
             print(f"{agent.log_prefix}❌ All API retries exhausted with no successful response.")
+            # Refund the iteration budget consumed for this call — no
+            # useful work was done, so the subagent (or parent) should
+            # not lose an iteration to a provider failure (#77305).
+            # Without this, a burst of 429s deep in a long subagent run
+            # burns the entire budget on failed API calls before the
+            # fallback chain gets a fair chance.
+            agent.iteration_budget.refund()
+            api_call_count -= 1
+            agent._api_call_count = api_call_count
             agent._persist_session(messages, conversation_history)
             break
 
