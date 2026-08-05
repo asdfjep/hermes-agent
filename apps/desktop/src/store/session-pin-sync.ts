@@ -20,19 +20,46 @@
  * the local set untouched.
  */
 
+
 import { setSessionPinnedRemote } from '@/hermes'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
-import { $sessions, sessionMatchesStoredId, sessionPinId } from '@/store/session'
+import {
+  $sessions,
+  appliedSessionListGeneration,
+  issuedSessionListGeneration,
+  sessionMatchesStoredId,
+  sessionPinId
+} from '@/store/session'
 
 // pin ids we've successfully PATCHed pinned=true this session.
 const mirrored = new Set<string>()
 // pin ids awaiting their row so we can resolve the owning profile before PATCH.
 const pending = new Set<string>()
-// Writes we've issued but not yet had acked, id -> value written. A list page
-// already in flight when we PATCH still carries the old value, so it must not
-// be read as the server disagreeing with us. Cleared when the write settles —
-// the request's own lifetime is the guard, so nothing can leave one open.
-const unconfirmed = new Map<string, boolean>()
+// Writes we've issued: id -> { value, seq, acked, issuedAt }. The guard
+// survives the PATCH ack because a list request issued BEFORE the write can
+// land AFTER the ack still carrying the old value (#76919, follow-up to
+// #74570). `seq` lets a later write's guard outlive a stale ack from an
+// earlier one.
+//
+// A contradicting page is judged by REQUEST ORDER, not by its contents or its
+// array identity: `issuedAt` records the newest list-request generation at
+// write time, so any response at or below it demonstrably never saw the write.
+// That covers every pre-write response rather than only the first, and it
+// leaves a genuine later write from another Desktop instance free to be
+// adopted the moment a request issued after ours comes back.
+interface PinWrite {
+  value: boolean
+  seq: number
+  acked: boolean
+  /**
+   * The newest list-request generation that had been issued when this write
+   * went out. Any response at or below it was in flight before the write and
+   * therefore cannot reflect it, however many such responses arrive.
+   */
+  issuedAt: number
+}
+const writes = new Map<string, PinWrite>()
+let writeSeq = 0
 
 function profileFor(pinId: string): null | string | undefined {
   return $sessions.get().find(row => sessionMatchesStoredId(row, pinId))?.profile
@@ -40,14 +67,27 @@ function profileFor(pinId: string): null | string | undefined {
 
 /** PATCH the flag, guarding reads against pages that predate the write. */
 function writePin(id: string, pinned: boolean, profile?: null | string): Promise<void> {
-  unconfirmed.set(id, pinned)
+  const seq = ++writeSeq
+
+  writes.set(id, { value: pinned, seq, acked: false, issuedAt: issuedSessionListGeneration() })
 
   return setSessionPinnedRemote(id, pinned, profile).then(
     () => {
-      unconfirmed.delete(id)
+      const entry = writes.get(id)
+
+      // Only the LATEST write's ack may settle the guard; a stale ack from a
+      // superseded write must not clear a newer intent.
+      if (entry && entry.seq === seq) {
+        entry.acked = true
+      }
     },
     (err: unknown) => {
-      unconfirmed.delete(id)
+      const entry = writes.get(id)
+
+      if (entry && entry.seq === seq) {
+        writes.delete(id)
+      }
+
       throw err
     }
   )
@@ -57,15 +97,16 @@ function writePin(id: string, pinned: boolean, profile?: null | string): Promise
  * Adopt the server's pin state for every row in the current page.
  *
  * Runs after the push pass so local intent is already fenced (`pending` /
- * `unconfirmed`) by the time the page is read — a fresh local toggle whose
+ * write guard) by the time the page is read — a fresh local toggle whose
  * PATCH hasn't landed yet must win over the stale row, not be reverted by it
  * (#74570). Remote pins adopted here are marked mirrored before the local set
  * changes, so the re-entrant reconcile doesn't echo them back as a PATCH.
  */
 function pullRemotePins(): void {
   const local = new Set($pinnedSessionIds.get())
+  const page = $sessions.get()
 
-  for (const row of $sessions.get()) {
+  for (const row of page) {
     // A backend without the flag has no opinion; never act on `undefined`.
     if (typeof row.pinned !== 'boolean') {
       continue
@@ -77,10 +118,27 @@ function pullRemotePins(): void {
     const heldLocally = local.has(pinId) || local.has(row.id)
 
     // A write of ours the page hasn't caught up to yet is newer than the page.
-    const awaited = unconfirmed.has(pinId) ? unconfirmed.get(pinId) : unconfirmed.get(row.id)
+    const awaited = writes.get(pinId) ?? writes.get(row.id)
 
-    if (awaited !== undefined && awaited !== row.pinned) {
-      continue
+    if (awaited) {
+      if (!awaited.acked && awaited.value !== row.pinned) {
+        // Still in flight — never adopt a contradicting page.
+        continue
+      }
+
+      if (awaited.value !== row.pinned && appliedSessionListGeneration() <= awaited.issuedAt) {
+        // This page answers a request issued no later than our write, so it
+        // cannot have observed it. Stale by ordering, not by guesswork — and
+        // this holds for every such response, not just the first, which is
+        // what a page-identity heuristic could not do.
+        continue
+      }
+
+      // Either the page reflects our write, or it answers a request issued
+      // after it. Both mean the guard is spent; a genuine opposite value from
+      // another Desktop instance falls through here and is adopted below.
+      writes.delete(pinId)
+      writes.delete(row.id)
     }
 
     // Local intent still waiting on its PATCH (row unresolved when the push
@@ -112,9 +170,10 @@ function reconcile(): void {
 
   // Push before pull. The pin listener fires synchronously on a local toggle,
   // so this reconcile runs before the PATCH for that toggle exists anywhere.
-  // The push pass below records the intent (`pending`, then `unconfirmed` via
+  // The push pass below records the intent (`pending`, then a write guard via
   // writePin) — only then may the pull read the page, where those fences stop
-  // the still-stale row from silently reverting the user's action (#74570).
+  // the still-stale row from silently reverting the user's action (#74570,
+  // #76919).
   const current = new Set($pinnedSessionIds.get())
 
   // Unpinned: anything we were tracking that's no longer in the set.
@@ -159,4 +218,12 @@ export function watchSessionPins(): void {
   reconcile()
   $pinnedSessionIds.listen(reconcile)
   $sessions.listen(reconcile)
+}
+
+// Test-only: clear module state between tests (mirrors _resetCodingStatusForTests).
+export function _resetSessionPinSyncStateForTests(): void {
+  mirrored.clear()
+  pending.clear()
+  writes.clear()
+  writeSeq = 0
 }

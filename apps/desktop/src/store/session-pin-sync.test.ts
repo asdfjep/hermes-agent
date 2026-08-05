@@ -11,14 +11,32 @@ vi.mock('@/hermes', () => ({
 }))
 
 import { $pinnedSessionIds } from '@/store/layout'
-import { $sessions } from '@/store/session'
+import {
+  $sessions,
+  _resetSessionListGenerationForTests,
+  beginSessionListRequest,
+  markSessionListApplied
+} from '@/store/session'
 
-import { watchSessionPins } from './session-pin-sync'
+import { _resetSessionPinSyncStateForTests, watchSessionPins } from './session-pin-sync'
 
 const row = (id: string, extra: Partial<SessionInfo> = {}): SessionInfo =>
   ({ id, message_count: 1, source: 'cli', started_at: 0, title: id, ...extra }) as SessionInfo
 
 const flush = () => Promise.resolve()
+
+/**
+ * Apply a session-list response the way the real refresh does: claim a
+ * generation when the request is ISSUED, then mark it applied when its rows
+ * land. Splitting the two is the whole point — a response can only be judged
+ * stale by comparing when its request went out against when the write did.
+ */
+const issueSessionListRequest = (): number => beginSessionListRequest()
+
+const applySessionListResponse = (generation: number, rows: SessionInfo[]): void => {
+  markSessionListApplied(generation)
+  $sessions.set(rows)
+}
 
 beforeAll(() => {
   ;(globalThis as { window?: unknown }).window ??= {}
@@ -30,6 +48,8 @@ beforeAll(() => {
 beforeEach(() => {
   $sessions.set([])
   $pinnedSessionIds.set([])
+  _resetSessionPinSyncStateForTests()
+  _resetSessionListGenerationForTests()
   patch.mockClear()
 })
 
@@ -122,7 +142,8 @@ describe('watchSessionPins remote pull', () => {
     await flush()
     patch.mockClear()
 
-    // Another app unpinned it; our next refresh carries the new truth.
+    // Mirror PATCH settles; a later page with genuine server truth (another
+    // app unpinned it) must be honored without requiring a reflecting page.
     $sessions.set([row('gone', { pinned: false })])
     await flush()
 
@@ -181,31 +202,119 @@ describe('watchSessionPins remote pull', () => {
     expect(patch).toHaveBeenCalledWith('deferred', true, undefined)
   })
 
-  it('ignores a stale page that contradicts a write still in flight', async () => {
+  it('never reverts a write when a stale page lands after the PATCH ack (#76919)', async () => {
     let settle: (v: { ok: boolean }) => void = () => {}
 
     patch.mockImplementationOnce(() => new Promise(resolve => (settle = resolve)))
 
-    $sessions.set([row('race')])
-    $pinnedSessionIds.set(['race'])
+    $sessions.set([row('postack')])
+
+    // Two list requests go out BEFORE the user's write. Both are in flight and
+    // neither can possibly observe it.
+    const preWriteRequest = issueSessionListRequest()
+    const secondPreWriteRequest = issueSessionListRequest()
+
+    $pinnedSessionIds.set(['postack'])
     await flush()
-    expect(patch).toHaveBeenCalledWith('race', true, undefined)
+    expect(patch).toHaveBeenCalledWith('postack', true, undefined)
 
-    // A list request issued before the PATCH lands still says pinned=false.
-    // Honouring it would silently undo the pin the user just made.
-    $sessions.set([row('race', { pinned: false })])
+    // One of them lands while the PATCH is still in flight. Honouring it would
+    // silently undo the pin the user just made.
+    applySessionListResponse(preWriteRequest, [row('postack', { pinned: false })])
     await flush()
+    expect($pinnedSessionIds.get()).toContain('postack')
 
-    expect($pinnedSessionIds.get()).toContain('race')
-
-    // Once the write is acked, later server truth is honoured again.
+    // The PATCH acks — but the in-flight page STILL hasn't landed.
     settle({ ok: true })
     await flush()
     await flush()
 
-    $sessions.set([row('race', { pinned: false }), row('other')])
+    // The stale response (its request issued before the write) finally lands
+    // AFTER the ack, still carrying the pre-write value. Must not revert the
+    // toggle — and must not re-PATCH the wrong value durable.
+    applySessionListResponse(preWriteRequest, [row('postack', { pinned: false }), row('other')])
+    await flush()
+    expect($pinnedSessionIds.get()).toContain('postack')
+    expect(patch).not.toHaveBeenCalledWith('postack', false, undefined)
+
+    // A SECOND response whose request also predates the write. This is what an
+    // identity-based skip could not handle: distinct rows, distinct array, but
+    // still a page that never saw the write. Ordering refuses it too.
+    applySessionListResponse(secondPreWriteRequest, [
+      row('postack', { pinned: false }),
+      row('other'),
+      row('third')
+    ])
+    await flush()
+    expect($pinnedSessionIds.get()).toContain('postack')
+    expect(patch).not.toHaveBeenCalledWith('postack', false, undefined)
+
+    // A response to a request issued AFTER the write is genuine server truth,
+    // even though it disagrees — another Desktop instance unpinned it.
+    applySessionListResponse(beginSessionListRequest(), [
+      row('postack', { pinned: false }),
+      row('other')
+    ])
+    await flush()
+    expect($pinnedSessionIds.get()).not.toContain('postack')
+  })
+
+  it('honors a remote opposite pin on the first response issued after the write', async () => {
+    let settle: (v: { ok: boolean }) => void = () => {}
+
+    patch.mockImplementationOnce(() => new Promise(resolve => (settle = resolve)))
+
+    $sessions.set([row('remote-flip')])
+    $pinnedSessionIds.set(['remote-flip'])
+    await flush()
+    settle({ ok: true })
+    await flush()
+    await flush()
+    patch.mockClear()
+
+    // Another Desktop instance unpins it. The very next request we issue
+    // observes that, so its response is authoritative immediately — no
+    // intervening reflecting page, and no second round trip wasted proving
+    // what ordering already establishes.
+    applySessionListResponse(beginSessionListRequest(), [row('remote-flip', { pinned: false })])
+    await flush()
+    expect($pinnedSessionIds.get()).not.toContain('remote-flip')
+  })
+
+  it('lets a later write outlive a stale ack from a superseded one', async () => {
+    let first: (v: { ok: boolean }) => void = () => {}
+
+    let second: (v: { ok: boolean }) => void = () => {}
+
+    patch.mockImplementationOnce(() => new Promise(resolve => (first = resolve)))
+    patch.mockImplementationOnce(() => new Promise(resolve => (second = resolve)))
+
+    // Local pin (write 1 in flight), then quickly unpin (write 2 in flight).
+    $pinnedSessionIds.set(['flap'])
+    $sessions.set([row('flap', { pinned: true })])
+    await flush()
+    expect(patch).toHaveBeenCalledWith('flap', true, undefined)
+    $pinnedSessionIds.set([])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+
+    // The FIRST (superseded) ack arrives — it must not clear the guard for
+    // the unpin write that is still in flight.
+    first({ ok: true })
+    await flush()
     await flush()
 
-    expect($pinnedSessionIds.get()).not.toContain('race')
+    // A stale page still says pinned=true; the unpin must hold.
+    $sessions.set([row('flap', { pinned: true })])
+    await flush()
+    expect($pinnedSessionIds.get()).not.toContain('flap')
+
+    // Second ack lands; a page reflecting pinned=false clears the guard.
+    second({ ok: true })
+    await flush()
+    await flush()
+    $sessions.set([row('flap', { pinned: false })])
+    await flush()
+    expect($pinnedSessionIds.get()).not.toContain('flap')
   })
 })
