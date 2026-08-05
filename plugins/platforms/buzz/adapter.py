@@ -98,8 +98,6 @@ _DM_DISCOVERY_EVERY = 5
 # How often the WebSocket loop re-syncs its subscription set with channels
 # discovered by the discovery task (seconds of recv silence before a sweep).
 _WS_SUB_SYNC_INTERVAL = 10.0
-# Bound on the per-message thread-root resolution cache.
-_THREAD_ROOT_CACHE_CAP = 2000
 
 _DEFAULT_POLL_INTERVAL = 4.0
 _MIN_POLL_INTERVAL = 1.0
@@ -461,8 +459,6 @@ class BuzzAdapter(BasePlatformAdapter):
         self._channel_meta: Dict[str, dict] = {}
         self._user_names: Dict[str, str] = {}
         self._poll_count = 0
-        # message event id -> resolved thread root event id
-        self._thread_root_cache: Dict[str, str] = {}
 
     @property
     def name(self) -> str:
@@ -1180,11 +1176,18 @@ class BuzzAdapter(BasePlatformAdapter):
     # Hermes session: the gateway's session key includes ``thread_id``, so
     # threads inside one channel no longer share context.  A top-level
     # message is its own thread root; replies resolve the root through their
-    # ``e`` tags, falling back to ``buzz messages thread`` when the relay
-    # does not include an explicit ``root`` marker.
+    # ``e`` tags.  Per NIP-10 the FIRST ``e`` tag names the thread root (the
+    # last names the immediate parent), which the Buzz app follows when it
+    # builds reply tags.  We intentionally do not consult ``buzz messages
+    # thread`` here: that command returns the event plus its *descendants*,
+    # not the ancestors, so it cannot resolve the root of a reply.
 
     async def _resolve_thread_root(self, channel_id: str, event: dict) -> Optional[str]:
-        """Return the thread-root event id for ``event``, or None."""
+        """Return the thread-root event id for ``event``, or None.
+
+        Top-level messages (no ``e`` tags) head their own thread.  Replies
+        inherit the thread root from their first ``e`` tag.
+        """
         event_id = str(event.get("id") or "")
         if not event_id:
             return None
@@ -1203,38 +1206,8 @@ class BuzzAdapter(BasePlatformAdapter):
         if not e_tags:
             # Top-level message: it heads its own thread.
             return event_id
-        # Prefer an explicit root marker if the relay provides one.
-        for tag in e_tags:
-            if len(tag) > 3 and str(tag[3]) == "root":
-                return str(tag[1])
-        cached = self._thread_root_cache.get(event_id)
-        if cached:
-            return cached
-        root = await self._fetch_thread_root(channel_id, event_id, e_tags)
-        if root:
-            self._thread_root_cache[event_id] = root
-            if len(self._thread_root_cache) > _THREAD_ROOT_CACHE_CAP:
-                keys = list(self._thread_root_cache)
-                for key in keys[: len(keys) // 2]:
-                    self._thread_root_cache.pop(key, None)
-        return root
-
-    async def _fetch_thread_root(
-        self, channel_id: str, event_id: str, e_tags: List[list]
-    ) -> Optional[str]:
-        """Resolve the thread root via the CLI, falling back to the first
-        ``e`` tag (immediate parent) on any failure."""
-        fallback = str(e_tags[0][1])
-        code, out, _err = await self._run_cli(
-            ["messages", "thread", "--channel", channel_id, "--event", event_id]
-        )
-        if code != 0:
-            return fallback
-        events = _parse_json_list(out)
-        if not events:
-            return fallback
-        root = min(events, key=lambda e: int(e.get("created_at") or 0))
-        return str(root.get("id") or fallback)
+        # NIP-10: the first ``e`` tag is the thread root.
+        return str(e_tags[0][1])
 
     # ── DM classification (issue #68871) ──────────────────────────────────
     #

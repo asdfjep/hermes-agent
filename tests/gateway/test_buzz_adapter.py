@@ -337,16 +337,10 @@ class TestThreadSessions:
         event = _event("e1", content="reply", created_at=200)
         event["tags"] = [["h", CHANNEL], ["e", "parent1", "", "reply"]]
         cli = _ScriptedCli()
-        cli.script("messages", "thread", [
-            {"id": "root1", "created_at": 100},
-            {"id": "parent1", "created_at": 150},
-            {"id": "e1", "created_at": 200},
-        ])
         a._run_cli = cli
-        assert await a._resolve_thread_root(CHANNEL, event) == "root1"
-        # Cached for the next identical event
-        assert await a._resolve_thread_root(CHANNEL, event) == "root1"
-        assert len(cli.calls) == 1
+        # NIP-10: the first e-tag is the root; no CLI round-trip is needed.
+        assert await a._resolve_thread_root(CHANNEL, event) == "parent1"
+        assert cli.calls == []
 
     @pytest.mark.asyncio
     async def test_dispatch_carries_thread_id(self):
