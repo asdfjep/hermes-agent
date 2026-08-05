@@ -318,6 +318,24 @@ def _is_cron_silence_response(text: str) -> bool:
 
     return is_autonomous_silence_response(text)
 
+
+def _is_wake_gate_silent_run(output: str, final_response: str) -> bool:
+    """Return True when a silent cron result came from a wakeAgent=false gate.
+
+    ``run_job`` intentionally returns the public ``SILENT_MARKER`` for both an
+    agent-authored silent response and a pre-agent script gate.  The saved output
+    document carries the provenance so the delivery/logging path can preserve
+    the distinction without changing the return tuple contract.
+    """
+    if not isinstance(output, str) or not isinstance(final_response, str):
+        return False
+    if final_response.strip().upper() != SILENT_MARKER:
+        return False
+
+    marker = "<!-- hermes-cron:wakeagent=false -->"
+    first_line = next((line.strip().lower() for line in output.splitlines() if line.strip()), "")
+    return first_line == marker
+
 # ---------------------------------------------------------------------------
 # Persistent thread pool for parallel cron jobs.
 # The tick function submits jobs here and returns immediately so the ticker
@@ -2858,6 +2876,7 @@ def run_job(
                 "Job '%s' (no_agent): wakeAgent=false gate — silent run", job_id
             )
             silent_doc = (
+                "<!-- hermes-cron:wakeagent=false -->\n"
                 f"# Cron Job: {job_name}\n\n"
                 f"**Job ID:** {job_id}\n"
                 f"**Run Time:** {now_iso}\n"
@@ -2977,6 +2996,7 @@ def run_job(
                 job_name, job_id,
             )
             silent_doc = (
+                "<!-- hermes-cron:wakeagent=false -->\n"
                 f"# Cron Job: {job_name}\n\n"
                 f"**Job ID:** {job_id}\n"
                 f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
@@ -4013,7 +4033,17 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
             # #46917).  Keeps the intentional bracketed-prefix / trailing-line
             # tolerance the cron contract relies on.
             if should_deliver and success and _is_cron_silence_response(deliver_content):
-                logger.info("Job '%s': agent returned %s — skipping delivery", job["id"], SILENT_MARKER)
+                if _is_wake_gate_silent_run(output, final_response):
+                    logger.info(
+                        "Job '%s': wakeAgent=false gate — skipping delivery",
+                        job["id"],
+                    )
+                else:
+                    logger.info(
+                        "Job '%s': agent returned %s — skipping delivery",
+                        job["id"],
+                        SILENT_MARKER,
+                    )
                 should_deliver = False
 
             if should_deliver:
