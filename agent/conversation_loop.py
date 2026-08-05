@@ -686,6 +686,35 @@ def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
     return True
 
 
+def _join_truncated_parts(parts: List[str], trailing: str = "") -> str:
+    """Join truncated response parts without gluing text together.
+
+    Each continuation pass of a truncated stream appends its partial text
+    as a separate entry in ``parts``.  Joining them with "" can glue the end
+    of one part directly onto the start of the next (e.g. "index.html"
+    followed by "Review the 5 changes" becomes "index.htmlReview the 5
+    changes").  Insert a newline between two parts only when neither
+    boundary already provides whitespace, so the output stays readable
+    regardless of where the truncation actually cut.  An optional
+    ``trailing`` suffix (the final, untruncated response) receives the same
+    boundary treatment against the last part.
+    """
+    joined: List[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if joined and not joined[-1][-1].isspace() and not part[0].isspace():
+            joined.append("\n")
+        joined.append(part)
+    if not joined:
+        return trailing
+    if trailing:
+        if not joined[-1][-1].isspace() and not trailing[0].isspace():
+            joined.append("\n")
+        joined.append(trailing)
+    return "".join(joined)
+
+
 def _get_continuation_prompt(is_partial_stub: bool, dropped_tools: Optional[List[str]] = None) -> str:
     if is_partial_stub and dropped_tools:
         tool_list = ", ".join(dropped_tools[:3])
@@ -3108,7 +3137,7 @@ def run_conversation(
                                 _retry.restart_with_length_continuation = True
                                 break
 
-                            partial_response = agent._strip_think_blocks("".join(truncated_response_parts)).strip()
+                            partial_response = agent._strip_think_blocks(_join_truncated_parts(truncated_response_parts)).strip()
                             agent._cleanup_task_resources(effective_task_id)
                             agent._persist_session(messages, conversation_history)
                             return {
@@ -6951,7 +6980,9 @@ def run_conversation(
                 codex_ack_continuations = 0
 
                 if truncated_response_parts:
-                    final_response = "".join(truncated_response_parts) + final_response
+                    final_response = _join_truncated_parts(
+                        truncated_response_parts, trailing=final_response
+                    )
                     truncated_response_parts = []
                     length_continue_retries = 0
                 
