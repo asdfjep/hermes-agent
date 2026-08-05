@@ -3408,6 +3408,19 @@ def _normalize_empty_agent_response(
     return response
 
 
+def _is_gateway_failure_delivery(
+    agent_result: dict,
+    *,
+    response_was_empty: bool,
+    normalized_response: str,
+) -> bool:
+    """Identify failure/retry text produced by the gateway rather than the agent."""
+    return bool(
+        agent_result.get("failed")
+        or (response_was_empty and normalized_response)
+    )
+
+
 def _is_gateway_hidden_reasoning_incomplete_turn(agent_result: dict) -> bool:
     """Detect retry-exhausted turns with hidden reasoning but no visible answer.
 
@@ -5464,6 +5477,7 @@ class TurnRunner:
                 "messages": result.get("messages", []),
                 "api_calls": result.get("api_calls", 0),
                 "failed": result.get("failed", False),
+                "gateway_generated_failure_response": bool(final_response),
                 # Sibling of the non-empty-response return below (#64686):
                 # the classifier's failure_reason must survive the
                 # empty-response normalization path too, or downstream
@@ -14278,6 +14292,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Plugins receive the MessageEvent and may return a dict influencing flow:
         #   {"action": "skip",    "reason": ...}    -> drop (no reply, plugin handled)
         #   {"action": "rewrite", "text":  ...}     -> replace event.text, continue
+        #   {"action": "allow", "error_policy": {...}} -> normal dispatch
+        #       with an optional per-event fail-silent policy
         #   {"action": "allow"}   /   None          -> normal dispatch
         # Hook runs BEFORE auth so plugins can handle unauthorized senders
         # (e.g. customer handover ingest) without triggering the pairing flow.
@@ -14316,6 +14332,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         source = event.source
                     break
                 if _action == "allow":
+                    _error_policy = _result.get("error_policy")
+                    if (
+                        isinstance(_error_policy, dict)
+                        and _error_policy.get("suppress_reply") is True
+                    ):
+                        _event_metadata = dict(getattr(event, "metadata", None) or {})
+                        _event_metadata["gateway_error_policy"] = {
+                            "suppress_reply": True,
+                            "alert_chat_id": str(
+                                _error_policy.get("alert_chat_id") or ""
+                            ).strip(),
+                            "alert_message": str(
+                                _error_policy.get("alert_message") or ""
+                            ).strip()[:1000],
+                        }
+                        event.metadata = _event_metadata
+                        setattr(
+                            event.source,
+                            "_gateway_error_policy",
+                            _event_metadata["gateway_error_policy"],
+                        )
                     break
 
         if is_internal:
@@ -17501,7 +17538,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             # Normalize empty responses: surface errors, partial failures, and
             # the case where agent did work but returned no text. Fix for #18765.
+            _response_was_empty = False
             if not _intentional_silence:
+                _response_was_empty = not bool(response)
                 response = _normalize_empty_agent_response(
                     agent_result, response, history_len=len(history),
                 )
@@ -17961,6 +18000,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
                 response = ""
 
+            if _is_gateway_failure_delivery(
+                agent_result,
+                response_was_empty=_response_was_empty,
+                normalized_response=response,
+            ):
+                _error_adapter = self._adapter_for_source(source)
+                _handle_governed_error = getattr(
+                    _error_adapter, "_handle_governed_error", None
+                )
+                if callable(_handle_governed_error) and await _handle_governed_error(event):
+                    return None
+
             # Auto voice reply: send TTS audio before the text response
             _already_sent = bool(agent_result.get("already_sent"))
             # Skip when streaming TTS already delivered audio for this turn (#60671).
@@ -18077,6 +18128,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         )
             except Exception:
                 logger.debug("Failed to persist inbound user message after agent exception", exc_info=True)
+            _error_adapter = self._adapter_for_source(source)
+            _handle_governed_error = getattr(
+                _error_adapter, "_handle_governed_error", None
+            )
+            if callable(_handle_governed_error) and await _handle_governed_error(event):
+                return None
             # Log full details server-side only; never expose raw exception
             # types or messages to end users (info-leakage risk).
             status_hint = ""
@@ -25353,6 +25410,24 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _delivery_result = response if isinstance(response, dict) else (result or {})
                     _previewed = bool(_delivery_result.get("response_previewed"))
                     first_response = _delivery_result.get("final_response", "")
+                    _queued_failure_delivery = _is_gateway_failure_delivery(
+                        _delivery_result,
+                        response_was_empty=bool(
+                            _delivery_result.get("gateway_generated_failure_response")
+                        ),
+                        normalized_response=first_response,
+                    )
+                    if _queued_failure_delivery:
+                        _handle_governed_error = getattr(
+                            adapter, "_handle_governed_error", None
+                        )
+                        if callable(_handle_governed_error):
+                            _governed_error_handler = cast(
+                                Callable[[Any], Awaitable[bool]],
+                                _handle_governed_error,
+                            )
+                            if await _governed_error_handler(source):
+                                first_response = ""
                     _already_streamed = _stream_confirmed_final_delivery(
                         _sc,
                         first_response,
