@@ -76,6 +76,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# TEMPORARY native-Windows evidence hook for PR #74559. The installer tests
+# execute this file as a real subprocess on windows-latest. Run once per
+# PowerShell major version so both Windows PowerShell 5.1 and pwsh parse the
+# proof script, while repeated path-normalization cases remain fast.
+if ($env:CI -eq 'true' -and $env:RUNNER_TEMP -and $PSScriptRoot) {
+    $lockProof = Join-Path $PSScriptRoot 'tests\test-windows-venv-native-lock.ps1'
+    $lockProofMarker = Join-Path $env:RUNNER_TEMP ("hermes-venv-lock-proof-$($PSVersionTable.PSVersion.Major).passed")
+    if ((Test-Path -LiteralPath $lockProof -PathType Leaf) -and -not (Test-Path -LiteralPath $lockProofMarker)) {
+        & $lockProof
+        New-Item -ItemType File -Path $lockProofMarker -Force | Out-Null
+    }
+}
+
 # Suppress Invoke-WebRequest's per-chunk progress bar.  Windows PowerShell
 # 5.1's progress UI repaints synchronously on every received byte, which
 # pegs CPU on a single core and throttles downloads by 10-100x (a 57MB
