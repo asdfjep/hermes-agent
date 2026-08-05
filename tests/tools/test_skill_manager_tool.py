@@ -947,3 +947,71 @@ class TestCuratorConsolidationDeleteGuard:
             assert allowed["success"] is True, allowed
 
         _reset_background_review_read_marks()
+
+
+def test_background_review_read_mark_returns_from_worker_thread(tmp_path):
+    """A skill_view worker's mark must authorize the review's next tool call."""
+    import threading
+
+    from tools.skill_manager_tool import (
+        _begin_background_review_read_marks,
+        _background_review_has_read,
+        _end_background_review_read_marks,
+        mark_background_review_skill_read,
+    )
+    from tools.skill_provenance import (
+        BACKGROUND_REVIEW,
+        reset_current_write_origin,
+        set_current_write_origin,
+    )
+    from tools.thread_context import propagate_context_to_thread
+
+    target = tmp_path / "reviewed" / "SKILL.md"
+    origin_token = set_current_write_origin(BACKGROUND_REVIEW)
+    marks_token = _begin_background_review_read_marks()
+    try:
+        worker = threading.Thread(
+            target=propagate_context_to_thread(
+                lambda: mark_background_review_skill_read(target)
+            )
+        )
+        worker.start()
+        worker.join(timeout=5)
+
+        assert not worker.is_alive()
+        assert _background_review_has_read(target) is True
+    finally:
+        _end_background_review_read_marks(marks_token)
+        reset_current_write_origin(origin_token)
+
+
+def test_background_review_read_marks_are_scope_isolated(tmp_path):
+    from tools.skill_manager_tool import (
+        _background_review_has_read,
+        _begin_background_review_read_marks,
+        _end_background_review_read_marks,
+        mark_background_review_skill_read,
+    )
+    from tools.skill_provenance import (
+        BACKGROUND_REVIEW,
+        reset_current_write_origin,
+        set_current_write_origin,
+    )
+
+    target = tmp_path / "reviewed" / "SKILL.md"
+    origin_token = set_current_write_origin(BACKGROUND_REVIEW)
+    outer_token = _begin_background_review_read_marks()
+    try:
+        mark_background_review_skill_read(target)
+        assert _background_review_has_read(target) is True
+
+        inner_token = _begin_background_review_read_marks()
+        try:
+            assert _background_review_has_read(target) is False
+        finally:
+            _end_background_review_read_marks(inner_token)
+
+        assert _background_review_has_read(target) is True
+    finally:
+        _end_background_review_read_marks(outer_token)
+        reset_current_write_origin(origin_token)
