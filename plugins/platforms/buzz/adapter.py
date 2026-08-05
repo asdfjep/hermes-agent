@@ -632,7 +632,13 @@ class BuzzAdapter(BasePlatformAdapter):
         if not content:
             return SendResult(success=False, error="Empty message")
         args = ["messages", "send", "--channel", str(chat_id), "--content", "-"]
-        reply_target = reply_to or (metadata or {}).get("thread_id")
+        metadata = metadata or {}
+        # At channel root, reply to the triggering message so Buzz shows a
+        # native Reply.  Inside an existing thread, anchor the new event to
+        # the resolved thread root instead of the immediate user message;
+        # this keeps it as a normal thread entry rather than a nested Reply.
+        thread_root = metadata.get("thread_id")
+        reply_target = thread_root or reply_to
         if reply_target:
             args += ["--reply-to", str(reply_target)]
         code, out, err = await self._run_cli(args, input_text=content)
@@ -1176,9 +1182,9 @@ class BuzzAdapter(BasePlatformAdapter):
     # Hermes session: the gateway's session key includes ``thread_id``, so
     # threads inside one channel no longer share context.  A top-level
     # message is its own thread root; replies resolve the root through their
-    # ``e`` tags.  Per NIP-10 the FIRST ``e`` tag names the thread root (the
-    # last names the immediate parent), which the Buzz app follows when it
-    # builds reply tags.  We intentionally do not consult ``buzz messages
+    # ``e`` tags.  Prefer the explicit NIP-10 markers, with a positional
+    # fallback for legacy events that omit them.  We intentionally do not
+    # consult ``buzz messages
     # thread`` here: that command returns the event plus its *descendants*,
     # not the ancestors, so it cannot resolve the root of a reply.
 
@@ -1191,7 +1197,9 @@ class BuzzAdapter(BasePlatformAdapter):
         event_id = str(event.get("id") or "")
         if not event_id:
             return None
-        e_tags = []
+        root_tag = None
+        reply_tag = None
+        legacy_e_tags = []
         tags = event.get("tags")
         if isinstance(tags, list):
             for tag in tags:
@@ -1202,12 +1210,26 @@ class BuzzAdapter(BasePlatformAdapter):
                     and len(tag) > 1
                     and str(tag[1])
                 ):
-                    e_tags.append(tag)
-        if not e_tags:
+                    event_ref = str(tag[1])
+                    legacy_e_tags.append(event_ref)
+                    marker = str(tag[3]).lower() if len(tag) > 3 else ""
+                    if marker == "root" and root_tag is None:
+                        root_tag = event_ref
+                    elif marker == "reply" and reply_tag is None:
+                        reply_tag = event_ref
+        if root_tag:
+            return root_tag
+        if reply_tag:
+            # A direct reply has only a ``reply`` tag; its parent is the
+            # thread root.  This also handles legacy replies whose relay
+            # omitted the explicit ``root`` marker.
+            return reply_tag
+        if not legacy_e_tags:
             # Top-level message: it heads its own thread.
             return event_id
-        # NIP-10: the first ``e`` tag is the thread root.
-        return str(e_tags[0][1])
+        # Legacy NIP-10 events without markers: Buzz historically emitted the
+        # root first, so preserve that positional compatibility as a fallback.
+        return legacy_e_tags[0]
 
     # ── DM classification (issue #68871) ──────────────────────────────────
     #
@@ -1383,6 +1405,7 @@ class BuzzAdapter(BasePlatformAdapter):
             user_id=user_id,
             user_name=user_name,
             thread_id=thread_id,
+            message_id=message_id,
         )
 
         event = MessageEvent(
