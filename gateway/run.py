@@ -11303,17 +11303,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         await self._send_restart_notification()
 
         # Broadcast a lightweight "gateway is back" message to configured home
-        # channels only for non-chat planned restarts (terminal/SIGUSR1/service
-        # paths). Chat-originated /restart already has a precise reply target
-        # in .restart_notify.json, so keep that lifecycle in the originating
-        # chat/topic instead of also leaking it to the configured home channel.
-        if planned_restart_notification_pending:
+        # channels.  Previously this was gated on planned restarts only
+        # (terminal/SIGUSR1/service paths), which meant crash recovery, cold
+        # starts, and post-update restarts never notified.  Chat-originated
+        # /restart already has a precise reply target in .restart_notify.json,
+        # so keep THAT lifecycle in the originating chat/topic instead of also
+        # leaking it to the configured home channel (#62512).
+        # _send_restart_notification() always consumes the marker in its
+        # finally block, so checking the file again here would always report
+        # False and incorrectly broadcast a second lifecycle notification.
+        # Use the value captured before the marker was consumed.
+        if not chat_restart_notification_pending:
             try:
                 await self._send_home_channel_startup_notifications(
                     skip_targets=None,
                 )
-            finally:
-                _clear_planned_restart_notification()
+            except Exception:
+                logger.warning(
+                    "Home-channel startup notification failed", exc_info=True,
+                )
+        if planned_restart_notification_pending:
+            _clear_planned_restart_notification()
 
         # Automatically continue fresh sessions that were interrupted by the
         # previous gateway restart/shutdown.  The resume_pending flag is cleared

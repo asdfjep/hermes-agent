@@ -65,6 +65,76 @@ class _SuccessfulAdapter(BasePlatformAdapter):
 
 
 @pytest.mark.asyncio
+async def test_cold_start_notifies_configured_home_channels(monkeypatch, tmp_path):
+    """Cold/crash recovery starts broadcast once when no chat restart is pending."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+    config = GatewayConfig(
+        platforms={Platform.DISCORD: PlatformConfig(enabled=True, token="***")},
+        sessions_dir=tmp_path / "sessions",
+    )
+    runner = GatewayRunner(config)
+    monkeypatch.setattr(
+        runner,
+        "_create_adapter",
+        lambda platform, platform_config: _SuccessfulAdapter(),
+    )
+    monkeypatch.setattr(runner.hooks, "discover_and_load", lambda: None)
+    monkeypatch.setattr(runner.hooks, "emit", AsyncMock())
+    monkeypatch.setattr(runner, "_send_restart_notification", AsyncMock(return_value=None))
+    home_notification = AsyncMock(return_value=set())
+    monkeypatch.setattr(
+        runner, "_send_home_channel_startup_notifications", home_notification
+    )
+
+    assert await runner.start() is True
+    home_notification.assert_awaited_once_with(skip_targets=None)
+    await runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_chat_restart_does_not_duplicate_home_startup_notification(
+    monkeypatch, tmp_path
+):
+    """A chat-targeted /restart remains mode-specific and is not broadcast twice."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+    marker = tmp_path / ".restart_notify.json"
+    marker.write_text("{}")
+    config = GatewayConfig(
+        platforms={Platform.DISCORD: PlatformConfig(enabled=True, token="***")},
+        sessions_dir=tmp_path / "sessions",
+    )
+    runner = GatewayRunner(config)
+    monkeypatch.setattr(
+        runner,
+        "_create_adapter",
+        lambda platform, platform_config: _SuccessfulAdapter(),
+    )
+    monkeypatch.setattr(runner.hooks, "discover_and_load", lambda: None)
+    monkeypatch.setattr(runner.hooks, "emit", AsyncMock())
+
+    async def _consume_restart_marker():
+        marker.unlink()
+        return ("discord", "restart-chat", None)
+
+    monkeypatch.setattr(
+        runner,
+        "_send_restart_notification",
+        AsyncMock(side_effect=_consume_restart_marker),
+    )
+    home_notification = AsyncMock(return_value=set())
+    monkeypatch.setattr(
+        runner, "_send_home_channel_startup_notifications", home_notification
+    )
+
+    assert await runner.start() is True
+    assert marker.exists() is False
+    home_notification.assert_not_awaited()
+    await runner.stop()
+
+
+@pytest.mark.asyncio
 async def test_start_gateway_verbosity_imports_redacting_formatter(monkeypatch, tmp_path):
     """Verbosity != None must not crash with NameError on RedactingFormatter (#8044)."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
