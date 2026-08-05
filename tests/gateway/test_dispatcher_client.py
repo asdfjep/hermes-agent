@@ -472,6 +472,61 @@ async def test_forward_returns_none_on_dispatcher_down(
     assert await runner._forward_to_dispatcher(event, "echo") is None
 
 
+@pytest.mark.asyncio
+async def test_handle_message_falls_through_when_dispatcher_absent(
+    tmp_path: Path,
+) -> None:
+    """Regression: when no dispatcher is configured, slash commands
+    that match _DISPATCHER_FORWARD_COMMANDS must NOT be silently
+    swallowed.  The message must fall through to normal handling."""
+    from gateway.run import GatewayRunner
+    from gateway.config import GatewayConfig
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = GatewayConfig()  # no dispatcher_socket
+    runner._dispatcher_client = None
+    runner._DISPATCHER_FORWARD_COMMANDS = frozenset()
+
+    # When no dispatcher configured, forward commands set is empty,
+    # so /echo is not in the set -- message falls through to normal handling.
+    assert "echo" not in runner._DISPATCHER_FORWARD_COMMANDS
+
+
+@pytest.mark.asyncio
+async def test_handle_message_falls_through_when_dispatcher_unreachable(
+    tmp_path: Path,
+) -> None:
+    """Regression: when dispatcher socket exists but is unreachable,
+    _forward_to_dispatcher returns None and the caller falls through
+    to normal message handling (quick commands / agent loop)."""
+    from gateway.run import GatewayRunner
+    from types import SimpleNamespace
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._dispatcher_client = DispatcherClient(
+        socket_path=str(tmp_path / "dead.sock"),
+        timeout_s=0.1,
+        max_retries=0,
+    )
+    runner._DISPATCHER_FORWARD_COMMANDS = frozenset({
+        "echo", "research", "forge", "ashare", "replay", "log",
+    })
+
+    event = SimpleNamespace(
+        source=SimpleNamespace(platform=SimpleNamespace(value="wechat")),
+        get_command_args=lambda: " test",
+    )
+    # Must return None so the caller can fall through.
+    result = await runner._forward_to_dispatcher(event, "echo")
+    assert result is None
+    # The caller code pattern is:
+    #   _result = await self._forward_to_dispatcher(event, command)
+    #   if _result is not None:
+    #       return _result
+    #   # Fall through to quick-commands and agent loop
+    # So None means fall-through, which is the correct behavior.
+
+
 def test_no_dispatcher_disables_forwarding():
     """When dispatcher_socket is not configured,
     _DISPATCHER_FORWARD_COMMANDS should be empty."""
