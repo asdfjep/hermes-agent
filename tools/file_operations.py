@@ -881,7 +881,81 @@ class ShellFileOperations(FileOperations):
             result = self._exec(f"command -v {cmd} >/dev/null 2>&1 && echo 'yes'")
             self._command_cache[cmd] = result.stdout.strip() == 'yes'
         return self._command_cache[cmd]
+
+    def _sample_ends_with_incomplete_utf8(self, path: str, sample_limit: int) -> bool:
+        """Prove that a raw sample ends with an incomplete valid UTF-8 sequence.
+
+        The terminal stream may replace undecodable bytes before this class
+        sees them, so the decoded U+FFFD at the sample boundary is ambiguous.
+        ``od`` keeps this probe bounded and emits ASCII hex, allowing strict
+        decoding of the original bytes without sending binary data through
+        the terminal stream. If the probe is unavailable or malformed, fail
+        closed and leave the replacement character intact.
+        """
+        if not self._has_command("od"):
+            return False
+
+        raw_result = self._exec(
+            f"od -An -v -tx1 -N {sample_limit} "
+            f"{self._escape_shell_arg(path)} 2>/dev/null"
+        )
+        if raw_result.exit_code != 0:
+            return False
+
+        try:
+            raw_sample = bytes.fromhex(raw_result.stdout)
+        except ValueError:
+            return False
+        if len(raw_sample) != sample_limit:
+            return False
+
+        try:
+            raw_sample.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return exc.reason == "unexpected end of data" and exc.end == len(raw_sample)
+        return False
     
+    def _binary_sample(self, path: str, file_size: int) -> str:
+        """Return a UTF-8-safe sample for binary detection.
+
+        Terminal backends decode command output with ``errors="replace"``.
+        A byte sample that ends halfway through a valid multibyte character
+        therefore produces a trailing U+FFFD even though the file is valid
+        UTF-8. Only extend samples with that exact boundary signal. Any
+        replacement character that remains inside the extended sample still
+        represents undecodable input and remains fail-closed.
+        """
+        sample_limit = 1000
+        sample_cmd = f"head -c {sample_limit} {self._escape_shell_arg(path)} 2>/dev/null"
+        sample_result = self._exec(sample_cmd)
+        sample = _strip_terminal_fence_leaks(sample_result.stdout)
+
+        if not sample.endswith("\ufffd") or file_size <= sample_limit:
+            return sample
+
+        extended_limit = sample_limit + 4
+        extended_result = self._exec(
+            f"head -c {extended_limit} {self._escape_shell_arg(path)} 2>/dev/null"
+        )
+        extended = _strip_terminal_fence_leaks(extended_result.stdout)
+        if not extended.endswith("\ufffd"):
+            return extended
+
+        # The extended probe can itself end in a newly split character. Do
+        # not let that second boundary hide an undecodable replacement from
+        # the original 1000-byte window. If the file ends within the probe,
+        # retain the replacement: it is truncated/invalid file content. A
+        # raw-byte probe is required before removing any replacement; a real
+        # invalid byte at this boundary must remain fail-closed. Return the
+        # original sample on an unproven path so its boundary U+FFFD remains
+        # inside the 1000-character binary-detection window.
+        if (
+            file_size <= extended_limit
+            or not self._sample_ends_with_incomplete_utf8(path, extended_limit)
+        ):
+            return sample
+        return extended[:-1]
+
     def _is_likely_binary(self, path: str, content_sample: str = None) -> bool:
         """
         Check if a file is likely binary.
@@ -1189,9 +1263,7 @@ class ShellFileOperations(FileOperations):
             )
         
         # Read a sample to check for binary content
-        sample_cmd = f"head -c 1000 {self._escape_shell_arg(path)} 2>/dev/null"
-        sample_result = self._exec(sample_cmd)
-        sample_output = _strip_terminal_fence_leaks(sample_result.stdout)
+        sample_output = self._binary_sample(path, file_size)
         
         if self._is_likely_binary(path, sample_output):
             return ReadResult(
@@ -1307,8 +1379,7 @@ class ShellFileOperations(FileOperations):
             file_size = 0
         if self._is_image(path):
             return ReadResult(is_image=True, is_binary=True, file_size=file_size)
-        sample_result = self._exec(f"head -c 1000 {self._escape_shell_arg(path)} 2>/dev/null")
-        sample_output = _strip_terminal_fence_leaks(sample_result.stdout)
+        sample_output = self._binary_sample(path, file_size)
         if self._is_likely_binary(path, sample_output):
             return ReadResult(
                 is_binary=True, file_size=file_size,
