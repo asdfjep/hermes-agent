@@ -326,6 +326,30 @@ class TestParseReasoningEffort:
 
 
 
+    def test_adaptive_is_accepted_as_a_meta_value(self):
+        """"adaptive" is a distinct meta-value (not merged into
+        VALID_REASONING_EFFORTS) that AIAgent resolves to a concrete level
+        per-turn — see agent.adaptive_reasoning."""
+        assert parse_reasoning_effort("adaptive") == {"enabled": True, "effort": "adaptive"}
+        assert "adaptive" not in VALID_REASONING_EFFORTS
+
+    @pytest.mark.parametrize(
+        "raw, expected_effort",
+        [
+            ("MEDIUM", "medium"),
+            ("High", "high"),
+            ("  low  ", "low"),
+            ("\tXHIGH\n", "xhigh"),
+            ("None", False),
+        ],
+    )
+    def test_case_and_whitespace_normalized(self, raw, expected_effort):
+        """Mixed case and surrounding whitespace are normalized before lookup."""
+        result = parse_reasoning_effort(raw)
+        if expected_effort is False:
+            assert result == {"enabled": False}
+        else:
+            assert result == {"enabled": True, "effort": expected_effort}
 
     @pytest.mark.parametrize(
         "value",
