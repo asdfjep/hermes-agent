@@ -7,13 +7,27 @@ describe('model-status-label', () => {
   it('formats display names consistently', () => {
     expect(displayModelName('anthropic/claude-opus-4.8-fast')).toBe('Opus 4.8')
     expect(displayModelName('openai/gpt-5.5-fast')).toBe('GPT-5.5')
-    expect(displayModelName('deepseek/deepseek-v4-pro-thinking')).toBe('Deepseek V4 Pro')
+    expect(displayModelName('deepseek/deepseek-v4-pro-thinking')).toBe('DeepSeek V4 Pro')
     expect(displayModelName('openai/gpt-5.5')).toBe('GPT-5.5')
   })
 
   it('strips trailing date-pin snapshots from the display name', () => {
     expect(displayModelName('claude-opus-4-5-20251101')).toBe('Opus 4 5')
     expect(displayModelName('anthropic/claude-haiku-4-5-20251001')).toBe('Haiku 4 5')
+  })
+
+  it('title-cases variant tokens on dotted ids and canonicalizes brand casing', () => {
+    expect(displayModelName('gpt-5.6-sol')).toBe('GPT-5.6 Sol')
+    expect(displayModelName('gpt-5.6-luna')).toBe('GPT-5.6 Luna')
+    expect(displayModelName('gpt-4.1-mini')).toBe('GPT-4.1 Mini')
+    // Digit-leading tokens are not variants: `4o` keeps its casing.
+    expect(displayModelName('gpt-4o')).toBe('GPT-4o')
+    expect(displayModelName('deepseek/deepseek-v4-pro')).toBe('DeepSeek V4 Pro')
+    expect(displayModelName('glm-5-2')).toBe('GLM 5 2')
+    expect(displayModelName('opencode-go/deepseek-v4-flash')).toBe('DeepSeek V4 Flash')
+    // Malformed trailing dash must not leak a space into the label.
+    expect(displayModelName('gpt-5.6-sol-')).toBe('GPT-5.6 Sol')
+    expect(displayModelName('-leading-dash')).toBe('Leading Dash')
   })
 
   it('maps reasoning effort to compact labels', () => {
