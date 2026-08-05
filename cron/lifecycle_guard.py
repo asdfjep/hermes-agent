@@ -258,7 +258,10 @@ def _read_referenced_script(path: Path) -> tuple[Optional[str], bool]:
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
         descriptor = os.open(path, flags)
-    except OSError:
+    except (OSError, ValueError):
+        # OSError: missing/unreadable paths. ValueError: embedded NUL in the
+        # path (CPython os.open) — a guarded path must never crash the guard
+        # (#76762 / #79398).
         return None, False
     try:
         metadata = os.fstat(descriptor)

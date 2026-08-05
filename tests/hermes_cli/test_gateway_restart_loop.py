@@ -695,6 +695,20 @@ class TestLifecycleGuardModule:
         )
         assert result is False
 
+    def test_nul_bearing_script_path_does_not_crash_guard(self):
+        """#79398: a shell-tokenized path with an embedded NUL must not crash
+        the guard via os.open raising ValueError (only OSError was caught
+        after #76762). Fail open: treat as unscannable, return False.
+        """
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+        cmd = "source /tmp/hermes-snap-\x00x.sh >/dev/null 2>&1"
+        result = contains_gateway_lifecycle_command_or_referenced_script(
+            cmd, cwd="/Users/agents"
+        )
+        assert result is False
+
     def test_shell_script_reference_walk_still_works(self, tmp_path):
         """The referenced-script walk still applies to real shell scripts:
         a .sh script that itself invokes a lifecycle command is caught."""
