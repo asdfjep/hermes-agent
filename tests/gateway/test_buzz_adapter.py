@@ -238,6 +238,127 @@ class TestMentionGating:
         await self._poll_with(adapter, _event("e1", content="just chatting", created_at=10))
         assert adapter._dispatched == []
 
+
+# ── Auto-join / group-channel discovery ──────────────────────────────────
+
+
+class TestAutoJoinChannels:
+
+    def _adapter(self, auto_join=True):
+        a = _make_adapter(extra={"auto_join_channels": auto_join})
+        a._channel_state = {}
+        a._channel_meta = {}
+        a._channel_names = {}
+        return a
+
+    @pytest.mark.asyncio
+    async def test_auto_join_watches_new_open_channel(self):
+        a = self._adapter()
+        cli = _ScriptedCli()
+        # channels list -> [new channel]; channels list --member -> []; join -> ok
+        cli.script("channels", "list", [{"channel_id": "new1", "name": "New"}])
+        cli.script("channels", "list", [], code=0)
+        cli.script("channels", "join", {"accepted": True}, code=0)
+        cli.script("messages", "get", [], code=0)
+        a._run_cli = cli
+
+        await a._discover_group_channels(seed=True)
+
+        assert "new1" in a._channel_state
+        assert ("channels", "join", "new1") in [
+            (args[0], args[1], args[-1]) for args, _ in cli.calls if args[0] == "channels"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_private_channel_join_failure_is_skipped(self):
+        a = self._adapter()
+        cli = _ScriptedCli()
+        cli.script("channels", "list", [{"channel_id": "priv1", "name": "Private"}])
+        cli.script("channels", "list", [], code=0)
+        cli.script("channels", "join", "", code=1, stderr="channel is private")
+        a._run_cli = cli
+
+        await a._discover_group_channels(seed=True)
+
+        assert "priv1" not in a._channel_state
+
+    @pytest.mark.asyncio
+    async def test_discovery_noop_when_disabled(self):
+        a = self._adapter(auto_join=False)
+        cli = _ScriptedCli()
+        a._run_cli = cli
+
+        await a._discover_group_channels(seed=True)
+
+        assert cli.calls == []
+        assert a._channel_state == {}
+
+
+# ── Thread sessions ──────────────────────────────────────────────────────
+
+
+class TestThreadSessions:
+
+    def _adapter(self):
+        a = _make_adapter(extra={"thread_sessions": True, "require_mention": False})
+        a._dispatched = []
+
+        async def capture(**kwargs):
+            a._dispatched.append(kwargs)
+
+        a._dispatch_message = capture
+        a._message_handler = AsyncMock()
+        a._channel_state[CHANNEL] = {"chat_type": "group", "last_ts": 0, "seen": {}}
+        return a
+
+    @pytest.mark.asyncio
+    async def test_top_level_message_is_own_thread_root(self):
+        a = self._adapter()
+        event = _event("e1", content="hello", created_at=100)
+        assert await a._resolve_thread_root(CHANNEL, event) == "e1"
+
+    @pytest.mark.asyncio
+    async def test_reply_with_root_marker_uses_marker(self):
+        a = self._adapter()
+        event = _event("e1", content="reply", created_at=100)
+        event["tags"] = [
+            ["h", CHANNEL],
+            ["e", "root1", "", "root"],
+            ["e", "parent1", "", "reply"],
+        ]
+        cli = _ScriptedCli()
+        a._run_cli = cli
+        assert await a._resolve_thread_root(CHANNEL, event) == "root1"
+        assert cli.calls == []  # no CLI round-trip needed
+
+    @pytest.mark.asyncio
+    async def test_reply_resolves_root_via_cli(self):
+        a = self._adapter()
+        event = _event("e1", content="reply", created_at=200)
+        event["tags"] = [["h", CHANNEL], ["e", "parent1", "", "reply"]]
+        cli = _ScriptedCli()
+        cli.script("messages", "thread", [
+            {"id": "root1", "created_at": 100},
+            {"id": "parent1", "created_at": 150},
+            {"id": "e1", "created_at": 200},
+        ])
+        a._run_cli = cli
+        assert await a._resolve_thread_root(CHANNEL, event) == "root1"
+        # Cached for the next identical event
+        assert await a._resolve_thread_root(CHANNEL, event) == "root1"
+        assert len(cli.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_dispatch_carries_thread_id(self):
+        a = self._adapter()
+        cli = _ScriptedCli()
+        cli.script("messages", "get", [
+            _event("e1", content="hello", created_at=100)
+        ])
+        a._run_cli = cli
+        await a._poll_channel(CHANNEL)
+        assert a._dispatched[0]["thread_id"] == "e1"
+
     @pytest.mark.asyncio
     async def test_name_mention_dispatched(self, adapter):
         await self._poll_with(adapter, _event("e1", content="hey @Chip can you help?", created_at=10))
@@ -536,5 +657,3 @@ class TestStandaloneSend:
         assert captured["input_text"] == "cron says hi"
         # The private key must never be part of argv
         assert all("nsec1x" not in str(a) for a in captured["args"])
-
-

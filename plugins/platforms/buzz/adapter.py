@@ -95,6 +95,11 @@ _SEEN_CAP = 500
 # Re-run DM discovery (``dms list`` plus the channels-list fallback) every
 # N poll sweeps to pick up conversations opened mid-run.
 _DM_DISCOVERY_EVERY = 5
+# How often the WebSocket loop re-syncs its subscription set with channels
+# discovered by the discovery task (seconds of recv silence before a sweep).
+_WS_SUB_SYNC_INTERVAL = 10.0
+# Bound on the per-message thread-root resolution cache.
+_THREAD_ROOT_CACHE_CAP = 2000
 
 _DEFAULT_POLL_INTERVAL = 4.0
 _MIN_POLL_INTERVAL = 1.0
@@ -392,6 +397,26 @@ class BuzzAdapter(BasePlatformAdapter):
             _rm_cfg = _rm_raw
         self.require_mention = str(_rm_cfg).strip().lower() not in ("false", "0", "no", "off")
 
+        # Auto-discover group channels: periodically list channels, auto-join
+        # open ones we are not a member of, and watch them. Lets channels
+        # created in the Buzz app be picked up without a gateway restart.
+        _aj_raw = os.getenv("BUZZ_AUTO_JOIN_CHANNELS")
+        if _aj_raw is None:
+            _aj_cfg = extra.get("auto_join_channels", False)
+        else:
+            _aj_cfg = _aj_raw
+        self.auto_join_channels = str(_aj_cfg).strip().lower() in ("true", "1", "yes", "on")
+
+        # Per-thread sessions: resolve each message's thread root and pass it
+        # as the source thread_id so Hermes sessions are keyed per thread
+        # instead of per channel.
+        _ts_raw = os.getenv("BUZZ_THREAD_SESSIONS")
+        if _ts_raw is None:
+            _ts_cfg = extra.get("thread_sessions", False)
+        else:
+            _ts_cfg = _ts_raw
+        self.thread_sessions = str(_ts_cfg).strip().lower() in ("true", "1", "yes", "on")
+
         # Inbound transport: "auto" (WebSocket with poll fallback, default),
         # "websocket" (require WS; fail connect when it can't authenticate),
         # or "poll" (CLI polling only). Env (BUZZ_TRANSPORT) overrides
@@ -436,6 +461,8 @@ class BuzzAdapter(BasePlatformAdapter):
         self._channel_meta: Dict[str, dict] = {}
         self._user_names: Dict[str, str] = {}
         self._poll_count = 0
+        # message event id -> resolved thread root event id
+        self._thread_root_cache: Dict[str, str] = {}
 
     @property
     def name(self) -> str:
@@ -828,6 +855,7 @@ class BuzzAdapter(BasePlatformAdapter):
         self._membership_since = max(self._membership_since, int(event.get("created_at") or 0))
         before = set(self._channel_state)
         await self._discover_dms(seed=False)
+        await self._discover_group_channels(seed=False)
         for channel_id in self._channel_state:
             if channel_id in before:
                 continue
@@ -862,7 +890,20 @@ class BuzzAdapter(BasePlatformAdapter):
                         if self._ws_ready is not None:
                             self._ws_ready.set()
                         backoff = 1.0
-                        async for raw in websocket:
+                        while True:
+                            try:
+                                raw = await asyncio.wait_for(
+                                    websocket.recv(), timeout=_WS_SUB_SYNC_INTERVAL
+                                )
+                            except asyncio.TimeoutError:
+                                # Periodically adopt channels discovered by the
+                                # discovery task (auto-join / new memberships).
+                                # The poll loop does not run in WebSocket mode,
+                                # so discovery is driven from here.
+                                await self._discover_dms(seed=False)
+                                await self._discover_group_channels(seed=False)
+                                await self._sync_ws_subscriptions(websocket, subscriptions)
+                                continue
                             try:
                                 message = json.loads(raw)
                             except (ValueError, TypeError):
@@ -909,6 +950,7 @@ class BuzzAdapter(BasePlatformAdapter):
                 try:
                     if self._poll_count % _DM_DISCOVERY_EVERY == 0:
                         await self._discover_dms(seed=False)
+                        await self._discover_group_channels(seed=False)
                     for channel_id in list(self._channel_state):
                         await self._poll_channel(channel_id)
                 except asyncio.CancelledError:
@@ -986,6 +1028,75 @@ class BuzzAdapter(BasePlatformAdapter):
             else:
                 self._channel_state[ch_id] = {"chat_type": "group", "last_ts": 0, "seen": OrderedDict()}
 
+    async def _discover_group_channels(self, *, seed: bool) -> None:
+        """Watch group channels we belong to and, when ``auto_join_channels``
+        is enabled, auto-join open channels created after startup so new
+        channels in the Buzz app are picked up without a gateway restart.
+
+        Membership is derived from ``channels list --member``; channels the
+        identity is not a member of are joined via kind:9021, which open
+        channels accept and private channels reject (skipped quietly).
+        """
+        if not self.auto_join_channels:
+            return
+        code, out, _err = await self._run_cli(["channels", "list"])
+        if code != 0:
+            return
+        listed = _parse_json_list(out)
+        member_ids: Optional[set] = None
+        for ch in listed:
+            ch_id = str(ch.get("channel_id") or "")
+            if not ch_id or ch_id in self._channel_state:
+                continue
+            self._channel_meta[ch_id] = ch
+            self._channel_names.setdefault(ch_id, str(ch.get("name") or ch_id))
+            if self._may_reclassify_as_dm(ch_id):
+                # DM conversations are owned by _discover_dms.
+                continue
+            if member_ids is None:
+                _, mout, _ = await self._run_cli(["channels", "list", "--member"])
+                member_ids = {
+                    str(c.get("channel_id"))
+                    for c in _parse_json_list(mout)
+                    if c.get("channel_id")
+                }
+            if ch_id not in member_ids:
+                jcode, _, jerr = await self._run_cli(
+                    ["channels", "join", "--channel", ch_id]
+                )
+                if jcode != 0:
+                    # Private channel (invitation required) or transient error.
+                    logger.debug(
+                        "Buzz: auto-join of channel %s failed — %s",
+                        ch_id,
+                        _cli_error_message(jerr, jcode),
+                    )
+                    continue
+                logger.info("Buzz: auto-joined channel %s", ch_id)
+            if seed:
+                await self._seed_channel(ch_id, chat_type="group")
+            else:
+                self._channel_state[ch_id] = {
+                    "chat_type": "group",
+                    "last_ts": 0,
+                    "seen": OrderedDict(),
+                }
+
+    async def _sync_ws_subscriptions(
+        self, websocket, subscriptions: Dict[str, Optional[str]]
+    ) -> None:
+        """Adopt channels added to ``_channel_state`` since the WebSocket
+        subscription set was built (auto-joined or membership-added channels).
+        """
+        existing = set(subscriptions.values())
+        for channel_id in list(self._channel_state):
+            if channel_id in existing:
+                continue
+            subscription_id = f"hermes-buzz-{len(subscriptions)}"
+            subscriptions[subscription_id] = channel_id
+            await self._send_channel_subscription(websocket, subscription_id, channel_id)
+            logger.info("Buzz: subscribed to new conversation %s", channel_id)
+
     async def _poll_channel(self, channel_id: str) -> None:
         state = self._channel_state.get(channel_id)
         if state is None:
@@ -1048,6 +1159,10 @@ class BuzzAdapter(BasePlatformAdapter):
         # strip applies to both chat types.
         dispatch_text = self._strip_mention(content)
 
+        thread_id = None
+        if self.thread_sessions:
+            thread_id = await self._resolve_thread_root(channel_id, event)
+
         await self._dispatch_message(
             text=dispatch_text,
             chat_id=channel_id,
@@ -1056,7 +1171,70 @@ class BuzzAdapter(BasePlatformAdapter):
             user_name=await self._resolve_user_name(pubkey),
             message_id=event_id,
             created_at=created_at,
+            thread_id=thread_id,
         )
+
+    # ── Thread-session resolution ─────────────────────────────────────────
+    #
+    # With ``thread_sessions`` enabled, each Buzz thread is mapped to its own
+    # Hermes session: the gateway's session key includes ``thread_id``, so
+    # threads inside one channel no longer share context.  A top-level
+    # message is its own thread root; replies resolve the root through their
+    # ``e`` tags, falling back to ``buzz messages thread`` when the relay
+    # does not include an explicit ``root`` marker.
+
+    async def _resolve_thread_root(self, channel_id: str, event: dict) -> Optional[str]:
+        """Return the thread-root event id for ``event``, or None."""
+        event_id = str(event.get("id") or "")
+        if not event_id:
+            return None
+        e_tags = []
+        tags = event.get("tags")
+        if isinstance(tags, list):
+            for tag in tags:
+                if (
+                    isinstance(tag, (list, tuple))
+                    and tag
+                    and tag[0] == "e"
+                    and len(tag) > 1
+                    and str(tag[1])
+                ):
+                    e_tags.append(tag)
+        if not e_tags:
+            # Top-level message: it heads its own thread.
+            return event_id
+        # Prefer an explicit root marker if the relay provides one.
+        for tag in e_tags:
+            if len(tag) > 3 and str(tag[3]) == "root":
+                return str(tag[1])
+        cached = self._thread_root_cache.get(event_id)
+        if cached:
+            return cached
+        root = await self._fetch_thread_root(channel_id, event_id, e_tags)
+        if root:
+            self._thread_root_cache[event_id] = root
+            if len(self._thread_root_cache) > _THREAD_ROOT_CACHE_CAP:
+                keys = list(self._thread_root_cache)
+                for key in keys[: len(keys) // 2]:
+                    self._thread_root_cache.pop(key, None)
+        return root
+
+    async def _fetch_thread_root(
+        self, channel_id: str, event_id: str, e_tags: List[list]
+    ) -> Optional[str]:
+        """Resolve the thread root via the CLI, falling back to the first
+        ``e`` tag (immediate parent) on any failure."""
+        fallback = str(e_tags[0][1])
+        code, out, _err = await self._run_cli(
+            ["messages", "thread", "--channel", channel_id, "--event", event_id]
+        )
+        if code != 0:
+            return fallback
+        events = _parse_json_list(out)
+        if not events:
+            return fallback
+        root = min(events, key=lambda e: int(e.get("created_at") or 0))
+        return str(root.get("id") or fallback)
 
     # ── DM classification (issue #68871) ──────────────────────────────────
     #
@@ -1219,6 +1397,7 @@ class BuzzAdapter(BasePlatformAdapter):
         user_name: str,
         message_id: str,
         created_at: int,
+        thread_id: Optional[str] = None,
     ) -> None:
         """Build a MessageEvent and hand it to the base class handler."""
         if not self._message_handler:
@@ -1230,6 +1409,7 @@ class BuzzAdapter(BasePlatformAdapter):
             chat_type=chat_type,
             user_id=user_id,
             user_name=user_name,
+            thread_id=thread_id,
         )
 
         event = MessageEvent(

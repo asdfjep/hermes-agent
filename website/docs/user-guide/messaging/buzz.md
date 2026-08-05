@@ -81,6 +81,8 @@ gateway:
         allowed_users: []                 # empty = allow all if allow_all_users is true; otherwise restrict to listed npubs/hex pubkeys
         require_mention: true             # in channels: only respond when addressed (@name, npub, or hex pubkey); DMs always dispatch regardless
         allow_all_users: false            # set true for community mode (everyone can chat, only owner is admin); false for private mode (only allowed_users)
+        auto_join_channels: false         # periodically discover channels and auto-join open ones, so new channels in the app are watched without a gateway restart
+        thread_sessions: false            # resolve each message's thread root and key Hermes sessions per thread instead of per channel
 ```
 
 **Why these defaults:**
@@ -90,6 +92,8 @@ gateway:
 - `poll_interval: 4` — balances inbound latency (up to 4s delay) against relay load. Lower values increase polling frequency; higher values reduce it.
 - `allowed_users: []` + `allow_all_users: false` — private mode by default. Only listed users can interact. Set `allow_all_users: true` for community mode where everyone can chat (admin tier still restricted to the owner).
 - `require_mention: true` — in channels, the agent only responds when addressed. DMs always dispatch regardless of this setting.
+- `auto_join_channels: true` — every ~10s the adapter lists channels, joins any open channel the identity is not a member of, and starts watching it (private channels are skipped because the relay rejects the join). New channels created in the Buzz app are picked up without a gateway restart.
+- `thread_sessions: true` — each message's thread root (top-level message id, or the root resolved from `e` tags via `buzz messages thread`) is passed as the source `thread_id`, so the gateway keys one Hermes session per thread. Replies inside a thread keep the thread's context; a new top-level message starts a fresh session.
 
 **Rationale:** Channels are for final results and conversation, not for the agent's internal tool execution log. Users see the final answer, not the steps taken to get there. This matches the behavior on Telegram and email, which already have these defaults.
 
