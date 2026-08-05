@@ -12,6 +12,7 @@ import { $projectScope, $projectTree, ALL_PROJECTS } from '@/store/projects'
 import {
   $activeSessionId,
   $activeSessionStoredIdRotation,
+  $currentBranch,
   $currentCwd,
   $currentFastMode,
   $currentModel,
@@ -21,8 +22,13 @@ import {
   $newChatWorkspaceTarget,
   $resumeFailedSessionId,
   $selectedStoredSessionId,
+  $sessions,
+  $workspaceCwdOwner,
+  getRememberedWorkspaceCwd,
+  releaseWorkspaceCwdOwner,
   setActiveSessionId,
   setActiveSessionStoredIdRotation,
+  setCurrentBranch,
   setCurrentCwd,
   setCurrentFastMode,
   setCurrentModel,
@@ -32,7 +38,9 @@ import {
   setNewChatWorkspaceTarget,
   setResumeFailedSessionId,
   setSelectedStoredSessionId,
-  setSessions
+  setSessions,
+  setWorkspaceCwdOwner,
+  workspaceCwdBelongsToSelectedSession
 } from '@/store/session'
 import { $sessionTiles } from '@/store/session-states'
 
@@ -76,7 +84,7 @@ function deferred<T>() {
 
 type HarnessHandle = Pick<
   ReturnType<typeof useSessionActions>,
-  'createBackendSessionForSend' | 'selectSidebarItem' | 'startFreshSessionDraft'
+  'createBackendSessionForSend' | 'openNewSessionTile' | 'selectSidebarItem' | 'startFreshSessionDraft'
 >
 
 function storedSession(overrides: Partial<SessionInfo> = {}): SessionInfo {
@@ -1682,5 +1690,714 @@ describe('selectSidebarItem', () => {
     expect(navigate).toHaveBeenCalledWith('/skills', undefined)
     expect(noteActiveTreeGroup).toHaveBeenCalledWith(null)
     expect(revealTreePane).toHaveBeenCalledWith('workspace')
+  })
+})
+
+// ── Workspace cwd ownership across a conversation switch (#71254) ─────────────
+// resumeSession publishes the new stored id synchronously, but the new
+// conversation's cwd only lands when session.resume settles. In that window
+// $currentCwd still holds the PREVIOUS conversation's folder, so anything that
+// derives from the workspace (the coding rail's Git probe) republishes the old
+// repo's facts under the newly selected chat.
+//
+// The fix is ownership, not emptiness: $currentCwd is deliberately NEVER cleared
+// on a switch (clearing collapses the workspace/review panes and drops file-tree
+// state), it is merely marked as not-yet-owned so the primary workspace slices
+// hide. These tests
+// pin the ownership TRANSITIONS at the resume boundary — entry, settle, warm
+// switch, and fresh draft — because that is where the window opens and closes.
+describe('resumeSession workspace cwd ownership', () => {
+  afterEach(() => {
+    cleanup()
+    setActiveSessionId(null)
+    setResumeFailedSessionId(null)
+    setSelectedStoredSessionId(null)
+    setMessages([])
+    setSessions([])
+    setCurrentBranch('')
+    // Clears the persisted workspace key too (setCurrentCwd removes it when
+    // blank), so a remembered path can't leak into another test's assertions.
+    setCurrentCwd('')
+    setWorkspaceCwdOwner(null)
+    vi.restoreAllMocks()
+  })
+
+  function mountResume(
+    requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>,
+    options: {
+      runtimeIdByStoredSessionIdRef?: MutableRefObject<Map<string, string>>
+      selectedStoredSessionId?: null | string
+      sessionStateByRuntimeIdRef?: MutableRefObject<Map<string, ClientSessionState>>
+    } = {}
+  ): Promise<(storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>> {
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+    render(<ResumeHarness onReady={r => (resume = r)} requestGateway={requestGateway} {...options} />)
+
+    return waitFor(() => {
+      expect(resume).not.toBeNull()
+
+      return resume!
+    })
+  }
+
+  it('claims the stored row workspace at resume entry, before session.resume settles', async () => {
+    // Switching from a chat in /repo-a into a chat whose stored row already
+    // records /repo-b. The seed + claim must happen at ENTRY: waiting for the
+    // RPC is exactly the window #71254 lives in.
+    setCurrentCwd('/repo-a')
+    setSessions([storedSession({ cwd: '/repo-b' })])
+
+    const resumeGate = deferred<Record<string, unknown>>()
+    let resumeRpcIssued = false
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'session.resume') {
+        resumeRpcIssued = true
+
+        return (await resumeGate.promise) as never
+      }
+
+      return {} as never
+    })
+
+    vi.mocked(getSessionMessages).mockResolvedValue({ messages: [], session_id: 'stored-1' } as never)
+
+    const resume = await mountResume(requestGateway)
+    const resumePromise = resume('stored-1', true)
+
+    // The RPC is in flight and unresolved — the intermediate state the coding
+    // rail sees on a switch.
+    await waitFor(() => expect(resumeRpcIssued).toBe(true))
+    expect($selectedStoredSessionId.get()).toBe('stored-1')
+    expect($currentCwd.get()).toBe('/repo-b')
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+
+    resumeGate.resolve({
+      session_id: 'runtime-1',
+      session_key: 'stored-1',
+      resumed: 'stored-1',
+      message_count: 0,
+      messages: [],
+      info: { cwd: '/repo-b', branch: 'main' }
+    })
+    await resumePromise
+
+    // The settle confirms the same workspace, so ownership stays claimed.
+    expect($currentCwd.get()).toBe('/repo-b')
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+  })
+
+  it('withholds ownership for a stored row with no cwd instead of adopting the previous folder', async () => {
+    // The COMMON switch target: a bare new chat is detached by design, so its
+    // row carries cwd: null. The path on screen is still /repo-a, and it is not
+    // this conversation's — so it stays visible (clearing would collapse the
+    // panes) but must read as unowned.
+    //
+    // Entering with a claim ALREADY standing for this same id is the state a
+    // re-entered resume arrives in (use-route-resume's retry, a reconnect, a
+    // reselect), while $currentCwd has meanwhile moved to another conversation's
+    // folder. Ownership therefore has to be actively RELEASED here — merely
+    // "not claiming" would leave the stale claim asserting that /repo-a is this
+    // conversation's workspace.
+    setSelectedStoredSessionId('stored-1')
+    setWorkspaceCwdOwner('stored-1')
+    setCurrentCwd('/repo-a')
+    setCurrentBranch('feature-a')
+    setSessions([storedSession({ cwd: null })])
+
+    const resumeGate = deferred<Record<string, unknown>>()
+    let resumeRpcIssued = false
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'session.resume') {
+        resumeRpcIssued = true
+
+        return (await resumeGate.promise) as never
+      }
+
+      return {} as never
+    })
+
+    vi.mocked(getSessionMessages).mockResolvedValue({ messages: [], session_id: 'stored-1' } as never)
+
+    const resume = await mountResume(requestGateway, { selectedStoredSessionId: 'stored-1' })
+    const resumePromise = resume('stored-1', true)
+
+    await waitFor(() => expect(resumeRpcIssued).toBe(true))
+    // The previous conversation's path is deliberately preserved...
+    expect($currentCwd.get()).toBe('/repo-a')
+    // ...but the newly selected conversation does not own it.
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(false)
+    // The branch label is derived from the workspace, so it cannot carry over.
+    expect($currentBranch.get()).toBe('')
+
+    resumeGate.resolve({
+      session_id: 'runtime-1',
+      session_key: 'stored-1',
+      resumed: 'stored-1',
+      message_count: 0,
+      messages: [],
+      info: {}
+    })
+    await resumePromise
+
+    // A settled report that still has no cwd is not evidence of ownership.
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(false)
+    expect($currentCwd.get()).toBe('/repo-a')
+  })
+
+  it('leaves the remembered workspace untouched when switching through a cwd-less session', async () => {
+    // Releasing ownership must not write cwd: the per-connection remembered
+    // workspace is what a relaunch restores, so a switch through a detached chat
+    // cannot be allowed to blank or rewrite it.
+    setCurrentCwd('/repo-a')
+    const rememberedBefore = getRememberedWorkspaceCwd()
+    setSessions([storedSession({ cwd: null })])
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'session.resume') {
+        return {
+          session_id: 'runtime-1',
+          session_key: 'stored-1',
+          resumed: params?.session_id,
+          message_count: 0,
+          messages: [],
+          info: {}
+        } as never
+      }
+
+      return {} as never
+    })
+
+    vi.mocked(getSessionMessages).mockResolvedValue({ messages: [], session_id: 'stored-1' } as never)
+
+    const resume = await mountResume(requestGateway)
+    await resume('stored-1', true)
+
+    expect(rememberedBefore).toBe('/repo-a')
+    expect(getRememberedWorkspaceCwd()).toBe(rememberedBefore)
+  })
+
+  it('claims ownership when the resume settles with an authoritative cwd', async () => {
+    // Entry had nothing to seed from (cwd-less row), so ownership was released;
+    // the settled runtime report is what hands it back. Without this the rail
+    // would stay hidden for the rest of the session.
+    setCurrentCwd('/repo-a')
+    setSessions([storedSession({ cwd: null })])
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'session.resume') {
+        return {
+          session_id: 'runtime-1',
+          session_key: 'stored-1',
+          resumed: params?.session_id,
+          message_count: 0,
+          messages: [],
+          info: { cwd: '/repo-c', branch: 'trunk' }
+        } as never
+      }
+
+      return {} as never
+    })
+
+    vi.mocked(getSessionMessages).mockResolvedValue({ messages: [], session_id: 'stored-1' } as never)
+
+    const resume = await mountResume(requestGateway)
+    await resume('stored-1', true)
+
+    expect($currentCwd.get()).toBe('/repo-c')
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+  })
+
+  it('claims ownership on a warm switch even when session.activate is unavailable', async () => {
+    // The warm fast-path's compat branch returns BEFORE applyRuntimeInfo would
+    // run, so an old backend without session.activate must not leave the switch
+    // permanently un-re-homed. The warm cache IS this conversation's own
+    // workspace truth, so the claim belongs next to the cwd write.
+    setCurrentCwd('/repo-a')
+    setWorkspaceCwdOwner('stored-previous')
+    setSessions([storedSession({ id: 'stored-A', cwd: '/repo-warm' })])
+
+    const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+      current: new Map([['stored-A', 'rt-A']])
+    }
+
+    const warmState = clientState('stored-A')
+    warmState.cwd = '/repo-warm'
+    warmState.branch = 'warm-branch'
+
+    const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([['rt-A', warmState]])
+    }
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.activate') {
+        // Shape isMissingRpcMethod recognizes as "backend predates the method".
+        throw new Error('Method not found: session.activate')
+      }
+
+      return {} as never
+    })
+
+    vi.mocked(getSessionMessages).mockResolvedValue({ messages: [], session_id: 'stored-A' } as never)
+
+    const resume = await mountResume(requestGateway, {
+      runtimeIdByStoredSessionIdRef,
+      sessionStateByRuntimeIdRef
+    })
+
+    await resume('stored-A', true)
+
+    // The compat branch swallowed the missing method (it fell back to
+    // session.usage) rather than throwing the switch away...
+    expect(requestGateway.mock.calls.map(([method]) => method)).toContain('session.usage')
+    // ...and the workspace is re-homed onto the session that was opened.
+    expect($currentCwd.get()).toBe('/repo-warm')
+    expect($selectedStoredSessionId.get()).toBe('stored-A')
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+  })
+
+  it('lets a fresh draft own its own workspace', async () => {
+    // A draft resolves its workspace synchronously, so there is no switch window
+    // to protect: selected id and owner are both null, which MATCH — the rail
+    // stays live on a new chat instead of withholding forever.
+    setSelectedStoredSessionId('stored-previous')
+    setWorkspaceCwdOwner('stored-previous')
+
+    const requestGateway = vi.fn(async () => ({}) as never)
+    let handle: HarnessHandle | null = null
+
+    render(<Harness onReady={value => (handle = value)} requestGateway={requestGateway} />)
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    act(() => handle!.startFreshSessionDraft({ preserveRoute: true }))
+
+    expect($selectedStoredSessionId.get()).toBeNull()
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+  })
+})
+
+// ── Workspace cwd ownership across a compression id rotation (#71254) ─────────
+// A rotation is a RENAME of the conversation the user is already looking at, not
+// a switch to another one: the folder is unchanged and the only thing that moved
+// is the stored id. If ownership keeps naming the rotated-out id while selection
+// moves to the tip, the mismatch is permanent and cannot self-heal — $currentCwd
+// never changes (so its subscription never fires), the owner is never written
+// again, and every primary read still sees a mismatch. The coding rail and
+// worktree menu then stay blank for the life of the session, which is worse than
+// the stale-facts bug ownership fixes.
+describe('stored-id rotation workspace cwd ownership', () => {
+  afterEach(() => {
+    cleanup()
+    setActiveSessionId(null)
+    setActiveSessionStoredIdRotation(null)
+    setSelectedStoredSessionId(null)
+    setSessions([])
+    // setCurrentCwd('') also drops the persisted workspace key, so the seeded
+    // path cannot leak into another test's assertions.
+    setCurrentCwd('')
+    setWorkspaceCwdOwner(null)
+    vi.restoreAllMocks()
+  })
+
+  it('keeps the workspace owned by the conversation after its stored id rotates', async () => {
+    const tipBefore = 'stored-A'
+    const tipAfter = 'stored-A-next'
+    const runtimeSessionId = 'runtime-A'
+    const activeSessionIdRef: MutableRefObject<string | null> = { current: runtimeSessionId }
+    const selectedStoredSessionIdRef: MutableRefObject<string | null> = { current: tipBefore }
+    const navigate = vi.fn()
+
+    // The realistic pre-rotation state: this conversation resumed into /repo-a
+    // and legitimately owns it, so probes are running.
+    setSessions([storedSession({ _lineage_root_id: tipBefore, id: tipAfter })])
+    setSelectedStoredSessionId(tipBefore)
+    setActiveSessionId(runtimeSessionId)
+    setCurrentCwd('/repo-a')
+    setWorkspaceCwdOwner(tipBefore)
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+
+    render(
+      <StoredIdRotationHarness
+        activeSessionIdRef={activeSessionIdRef}
+        getRoutedStoredSessionId={() => tipBefore}
+        navigate={navigate}
+        selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+      />
+    )
+
+    act(() => {
+      setActiveSessionStoredIdRotation({
+        nextStoredSessionId: tipAfter,
+        previousStoredSessionId: tipBefore,
+        runtimeSessionId
+      })
+    })
+
+    await waitFor(() => expect($selectedStoredSessionId.get()).toBe(tipAfter))
+
+    // Same conversation, same folder — the rotation must not move the workspace.
+    expect($currentCwd.get()).toBe('/repo-a')
+    // Ownership followed the rename, so the primary visibility gate stays open.
+    // Asserting the predicate (with the rotated selection above) is what pins
+    // owner === tip.
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+  })
+})
+
+// ── Workspace cwd ownership when a draft becomes a real conversation (#71254) ─
+// The first message on a fresh draft moves the selection from null (the draft)
+// onto a real stored id. Ownership has to move with it: the draft's folder IS
+// the new conversation's workspace. Claiming it only indirectly — via
+// applyRuntimeInfo(created.info) — is not enough, because `info` is OPTIONAL on
+// SessionCreateResponse and applyRuntimeInfo returns early for undefined. A
+// backend whose session.create omits `info` therefore left the marker on the
+// draft (null) while the selection named a real conversation, and that mismatch
+// does not self-heal: $currentCwd never moves (so its subscription never fires)
+// and the owner is never written again, so every later primary read still sees
+// the mismatch — a permanently blank coding rail rather than a brief pause.
+describe('createBackendSessionForSend workspace cwd ownership', () => {
+  afterEach(() => {
+    cleanup()
+    $newChatProfile.set(null)
+    $activeGatewayProfile.set('default')
+    setActiveSessionId(null)
+    setSelectedStoredSessionId(null)
+    setMessages([])
+    setSessions([])
+    // setCurrentCwd('') also drops the persisted workspace key, so the seeded
+    // draft path cannot leak into another test's assertions.
+    setCurrentCwd('')
+    setWorkspaceCwdOwner(null)
+    setNewChatWorkspaceTarget(undefined)
+    vi.restoreAllMocks()
+  })
+
+  it('claims the workspace for the created conversation when session.create omits info', async () => {
+    // Realistic draft pre-state: nothing is selected, nobody owns the path, and
+    // the composer is sitting in a folder — the draft owns its own workspace
+    // (null === null), so the rail is live before the send.
+    setSelectedStoredSessionId(null)
+    setWorkspaceCwdOwner(null)
+    setCurrentCwd('/repo-draft')
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.create') {
+        // NO `info` key — the shape an older backend answers with, and the one
+        // that left ownership behind on the draft.
+        return { session_id: RUNTIME_SESSION_ID, stored_session_id: 'stored-created' } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    render(<Harness onReady={value => (handle = value)} requestGateway={requestGateway} />)
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    await act(async () => {
+      await handle!.createBackendSessionForSend('first message')
+    })
+
+    // The selection moved onto the real conversation...
+    expect($selectedStoredSessionId.get()).toBe('stored-created')
+    // ...the draft's folder carried over unchanged (this is the same workspace,
+    // not a switch)...
+    expect($currentCwd.get()).toBe('/repo-draft')
+    // ...and the conversation now on screen owns it, so the coding rail is
+    // visible instead of remaining blank.
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+  })
+})
+
+// ── Workspace cwd ownership on a failed-delete rollback (#71254) ──────────────
+// Deleting the selected conversation optimistically tears it down via
+// startFreshSessionDraft(true), which hands ownership to the draft (null). When
+// the session.delete RPC then FAILS, the catch block puts the selection back —
+// and it has to put the owner back with it. Otherwise the restored conversation
+// is selected while the marker still names the draft, which is a permanent
+// mismatch: the primary repo/worktree slices remain hidden, and nothing on this
+// path restores ownership.
+// use-route-resume is not a backstop here — its gate is
+// (gatewayBecameOpen || !alreadyActive) && shouldResume, and the failure branch
+// restores activeSessionIdRef while leaving runtimeIdByStoredSessionIdRef
+// intact, so alreadyActive can be true and no resume re-claims the workspace.
+function RemoveSessionHarness({
+  activeSessionId,
+  navigate = vi.fn(),
+  onReady,
+  requestGateway,
+  runtimeIdByStoredSessionIdRef,
+  selectedStoredSessionId
+}: {
+  activeSessionId: null | string
+  navigate?: ReturnType<typeof vi.fn>
+  onReady: (removeSession: (storedSessionId: string) => Promise<void>) => void
+  requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
+  runtimeIdByStoredSessionIdRef?: MutableRefObject<Map<string, string>>
+  selectedStoredSessionId: null | string
+}) {
+  const ref = <T,>(value: T): MutableRefObject<T> => ({ current: value })
+
+  const actions = useSessionActions({
+    activeSessionId,
+    activeSessionIdRef: ref<string | null>(activeSessionId),
+    busyRef: ref(false),
+    creatingSessionRef: ref(false),
+    ensureSessionState: () => ({}) as ClientSessionState,
+    getRouteToken: () => 'token',
+    getRoutedStoredSessionId: () => selectedStoredSessionId,
+    navigate: navigate as never,
+    requestGateway,
+    resetViewSync: vi.fn(),
+    runtimeIdByStoredSessionIdRef: runtimeIdByStoredSessionIdRef ?? ref(new Map<string, string>()),
+    selectedStoredSessionId,
+    selectedStoredSessionIdRef: ref<string | null>(selectedStoredSessionId),
+    sessionStateByRuntimeIdRef: ref(new Map<string, ClientSessionState>()),
+    syncSessionStateToView: vi.fn(),
+    updateSessionState: () => ({}) as ClientSessionState
+  })
+
+  useEffect(() => {
+    onReady(actions.removeSession)
+  }, [actions.removeSession, onReady])
+
+  return null
+}
+
+describe('removeSession workspace cwd ownership on delete failure', () => {
+  afterEach(() => {
+    cleanup()
+    setActiveSessionId(null)
+    setSelectedStoredSessionId(null)
+    setMessages([])
+    setSessions([])
+    // setCurrentCwd('') also drops the persisted workspace key, so the seeded
+    // path cannot leak into another test's assertions.
+    setCurrentCwd('')
+    setWorkspaceCwdOwner(null)
+    vi.restoreAllMocks()
+  })
+
+  it('restores workspace ownership with the selection when session.delete rejects', async () => {
+    // The doomed conversation is the open one and legitimately owns /repo-doomed,
+    // so primary workspace state is visible before the delete.
+    setSessions([storedSession({ cwd: '/repo-doomed', id: 'stored-doomed' })])
+    setSelectedStoredSessionId('stored-doomed')
+    setCurrentCwd('/repo-doomed')
+    setWorkspaceCwdOwner('stored-doomed')
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+
+    // `@/hermes` is mocked at the top of this file, so its deleteSession is
+    // already a vi.fn(); make this delete reject to take the rollback branch.
+    const { deleteSession } = await import('@/hermes')
+    vi.mocked(deleteSession).mockRejectedValue(new Error('state.db is read-only'))
+
+    const requestGateway = vi.fn(async () => ({}) as never)
+    let removeSession: ((storedSessionId: string) => Promise<void>) | null = null
+
+    render(
+      <RemoveSessionHarness
+        activeSessionId={null}
+        onReady={remove => (removeSession = remove)}
+        requestGateway={requestGateway}
+        selectedStoredSessionId="stored-doomed"
+      />
+    )
+    await waitFor(() => expect(removeSession).not.toBeNull())
+
+    await act(async () => {
+      await removeSession!('stored-doomed')
+    })
+
+    // The rollback branch ran: startFreshSessionDraft had cleared the selection
+    // to null, and only the failure path puts it back.
+    expect(deleteSession).toHaveBeenCalledWith('stored-doomed', undefined)
+    expect($selectedStoredSessionId.get()).toBe('stored-doomed')
+    // And the conversation that is selected again owns the workspace. Left on
+    // the draft's null, the mismatch is permanent and the rail stays blank for
+    // the rest of the session.
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+  })
+})
+
+// ── Workspace cwd ownership across a split tile / create (#71254) ─────────────
+describe('openNewSessionTile workspace cwd ownership', () => {
+  afterEach(() => {
+    cleanup()
+    setSessions([])
+    $sessionTiles.set([])
+    setSelectedStoredSessionId(null)
+    setCurrentCwd('')
+    setWorkspaceCwdOwner(null)
+    vi.restoreAllMocks()
+  })
+
+  it('does not replace a fresh draft workspace with the new tile workspace', async () => {
+    setSelectedStoredSessionId(null)
+    setCurrentCwd('/repo-draft')
+    setWorkspaceCwdOwner(null)
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.create') {
+        return {
+          info: { cwd: '/repo-tile' },
+          session_id: 'tile-runtime',
+          stored_session_id: 'tile-stored'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    render(<Harness onReady={value => (handle = value)} requestGateway={requestGateway} />)
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    await act(async () => {
+      await handle!.openNewSessionTile('right', { cwd: '/repo-tile-requested' })
+    })
+
+    expect($selectedStoredSessionId.get()).toBeNull()
+    expect($currentCwd.get()).toBe('/repo-draft')
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
+  })
+})
+
+// ── Workspace cwd ownership across a fork / create (#71254) ───────────────────
+// A fork deliberately keeps the PARENT selected while minting a child in a
+// different repo. Its runtime info must remain background-scoped: the returned
+// patch still seeds the child session, but the main workspace and ownership stay
+// with the parent.
+describe('forkBranch workspace cwd ownership', () => {
+  afterEach(() => {
+    cleanup()
+    setSessions([])
+    $sessionTiles.set([])
+    setSelectedStoredSessionId(null)
+    // setCurrentCwd('') also drops the persisted workspace key, so the seeded
+    // path cannot leak into another test's assertions.
+    setCurrentCwd('')
+    setWorkspaceCwdOwner(null)
+    vi.restoreAllMocks()
+  })
+
+  it('does not claim the branch workspace for the parent left selected', async () => {
+    // The open chat reports no workspace of its own, so ownership is released and
+    // the visible path is still some earlier conversation's folder — the state
+    // every switch through a detached session lands in.
+    setSessions([
+      storedSession({ cwd: null, id: 'stored-parent', message_count: 1 }),
+      storedSession({ cwd: '/repo-branch', id: 'stored-source', message_count: 2 })
+    ])
+    setSelectedStoredSessionId('stored-parent')
+    setCurrentCwd('/repo-previous')
+    releaseWorkspaceCwdOwner()
+    const ownerBeforeFork = $workspaceCwdOwner.get()
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(false)
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.create') {
+        // The branch runs in ITS parent row's repo, which is not the folder the
+        // selected conversation is looking at.
+        return {
+          info: { cwd: '/repo-branch' },
+          session_id: 'branch-runtime',
+          stored_session_id: 'branch-stored'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    vi.mocked(getSessionMessages).mockResolvedValue({
+      messages: [{ content: 'branch me', role: 'user', timestamp: 1 }],
+      session_id: 'stored-source'
+    } as never)
+
+    let branchStoredSession: ((storedSessionId: string) => Promise<boolean>) | null = null
+    render(<BranchHarness onReady={branch => (branchStoredSession = branch)} requestGateway={requestGateway} />)
+    await waitFor(() => expect(branchStoredSession).not.toBeNull())
+
+    await expect(branchStoredSession!('stored-source')).resolves.toBe(true)
+
+    // The fork opened as its own tab and left the parent chat selected...
+    expect($selectedStoredSessionId.get()).toBe('stored-parent')
+    // ...and the live workspace never moved. A report for a conversation the user
+    // is NOT looking at must not touch $currentCwd at all: doing so re-keys the
+    // primary rail onto the branch's cached Git facts under the parent chat —
+    // #71254 from the other direction.
+    expect($currentCwd.get()).toBe('/repo-previous')
+    // The path is still recorded where a background session actually needs it:
+    // the branch's own row (the applier returns it on the patch, which the fork
+    // folds into that conversation's cache), not the live workspace.
+    expect($sessions.get().find(session => session.id === 'branch-stored')?.cwd).toBe('/repo-branch')
+    // Not touching $currentCwd also keeps the per-connection remembered workspace
+    // on the conversation in front of the user rather than persisting a folder
+    // they never navigated to.
+    expect(getRememberedWorkspaceCwd()).toBe('/repo-previous')
+    // The branch's folder is NOT the selected conversation's workspace, and the
+    // marker must still say so. Claiming here is what let the parent's coding rail
+    // publish the branch repo's Git facts.
+    expect($workspaceCwdOwner.get()).toBe(ownerBeforeFork)
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(false)
+  })
+})
+
+// The mirror-image guard for background tile/branch scoping: a create whose
+// session genuinely BECOMES the foreground selection must claim its workspace.
+// Otherwise the selected id changes while the owner stays on the draft, hiding
+// the primary coding rail even though the new conversation kept the same path.
+describe('createBackendSessionForSend workspace cwd ownership with runtime info', () => {
+  afterEach(() => {
+    cleanup()
+    $newChatProfile.set(null)
+    $activeGatewayProfile.set('default')
+    setActiveSessionId(null)
+    setSelectedStoredSessionId(null)
+    setMessages([])
+    setSessions([])
+    // setCurrentCwd('') also drops the persisted workspace key, so the seeded
+    // draft path cannot leak into another test's assertions.
+    setCurrentCwd('')
+    setWorkspaceCwdOwner(null)
+    setNewChatWorkspaceTarget(undefined)
+    vi.restoreAllMocks()
+  })
+
+  it('claims the workspace reported by session.create for the created conversation', async () => {
+    setSelectedStoredSessionId(null)
+    setWorkspaceCwdOwner(null)
+    setCurrentCwd('/repo-draft')
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.create') {
+        // The backend answers with the workspace it actually resolved (here a
+        // canonicalized path), so the claim has to follow `info.cwd`.
+        return {
+          info: { cwd: '/repo-draft-resolved' },
+          session_id: RUNTIME_SESSION_ID,
+          stored_session_id: 'stored-created'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    render(<Harness onReady={value => (handle = value)} requestGateway={requestGateway} />)
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    await act(async () => {
+      await handle!.createBackendSessionForSend('first message')
+    })
+
+    expect($selectedStoredSessionId.get()).toBe('stored-created')
+    expect($currentCwd.get()).toBe('/repo-draft-resolved')
+    // This create's session IS the new selection, so ownership moves with it and
+    // the coding rail is visible immediately.
+    expect($workspaceCwdOwner.get()).toBe('stored-created')
+    expect(workspaceCwdBelongsToSelectedSession()).toBe(true)
   })
 })

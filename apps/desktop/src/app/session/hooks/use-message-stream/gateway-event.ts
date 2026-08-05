@@ -46,6 +46,8 @@ import {
   $currentCwd,
   $currentModel,
   $currentProvider,
+  $selectedStoredSessionId,
+  $sessions,
   sessionMatchesStoredId,
   setCurrentBranch,
   setCurrentCwd,
@@ -57,6 +59,7 @@ import {
   setMessages,
   setSessions,
   setTurnStartedAt,
+  setWorkspaceCwdOwner,
   setYoloActive
 } from '@/store/session'
 import { dropSessionState } from '@/store/session-states'
@@ -78,6 +81,41 @@ import { hasSessionInfoStatePatch, sessionInfoStatePatch, SUBAGENT_EVENT_TYPES, 
 
 function firstBillingLine(text: string): string {
   return (text || '').split('\n')[0]?.trim() ?? ''
+}
+
+/**
+ * Whether a `session.info` payload's `stored_session_id` may be treated as the
+ * selected conversation's, so its cwd can be claimed for it (#71254).
+ *
+ * Absent is not the same as different: the backend omits the id on a
+ * not-yet-built (`lazy`) session, and refusing there would leave the workspace
+ * marked un-re-homed for the rest of the conversation. Matching goes through the
+ * lineage (see `sessionMatchesStoredId`) so a compression-rotated tip and the
+ * root the selection may hold still read as one conversation.
+ */
+function sessionInfoDescribesSelectedSession(storedSessionId: string | undefined): boolean {
+  const infoStoredSessionId = storedSessionId?.trim() || null
+  const selected = $selectedStoredSessionId.get() ?? null
+
+  if (!infoStoredSessionId) {
+    return true
+  }
+
+  // A named session cannot describe a fresh draft. Treating null selection as a
+  // wildcard lets a background tile/session.info overwrite the draft workspace.
+  if (!selected) {
+    return false
+  }
+
+  if (infoStoredSessionId === selected) {
+    return true
+  }
+
+  // Either id may be the live tip or the lineage root, so ask whether ONE row
+  // answers to both rather than assuming which side rotated.
+  return $sessions
+    .get()
+    .some(session => sessionMatchesStoredId(session, infoStoredSessionId) && sessionMatchesStoredId(session, selected))
 }
 
 /**
@@ -395,7 +433,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           // Active-session model/provider still flows through the session state
           // cache via updateSessionState → syncRuntimeMetadataToView below.
 
-          if (typeof payload?.cwd === 'string') {
+          if (typeof payload?.cwd === 'string' && sessionInfoDescribesSelectedSession(payload.stored_session_id)) {
             // The active session's agent can relocate itself (new repo/worktree
             // via the terminal). When the SAME active session's cwd actually
             // moves, follow it — refresh the project tree + scope so the sidebar
@@ -406,6 +444,26 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
             lastCwdInfoSessionRef.current = sessionId
             setCurrentCwd(payload.cwd)
+
+            // This is the backend reporting the ACTIVE session's real workspace,
+            // so the selected conversation owns the path we just wrote. Without
+            // the claim the marker keeps naming whoever owned the cwd before —
+            // including the unowned state a detached resume leaves behind — and
+            // the primary workspace-derived surfaces stay hidden against a folder
+            // the backend has just confirmed (#71254).
+            //
+            // An id that names a DIFFERENT conversation is never claimable (a
+            // background session's info must not re-home the foreground). An
+            // absent id is the active session's own, which is what `apply`
+            // already scoped this block to.
+            //
+            // "Different" has to be judged through the lineage, not raw string
+            // equality: the backend id is the live session_key, which auto-
+            // compression rotates to the continuation tip, while a selection made
+            // from a pinned row holds the stable lineage root. Comparing those
+            // literally reads the same conversation as a stranger, refuses the
+            // claim, and leaves the primary rail blank for the rest of the chat.
+            setWorkspaceCwdOwner($selectedStoredSessionId.get())
 
             if (cwdMoved && sameSession) {
               void followActiveSessionCwd(payload.cwd)
