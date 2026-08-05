@@ -960,12 +960,32 @@ def run_doctor(args):
         # Validate model.provider and model.default values
         try:
             # Raw-file diagnostic: inspects what the user actually wrote.
-            from hermes_cli.config import read_user_config_raw
-            cfg = read_user_config_raw(config_path)
-            model_section = cfg.get("model") or {}
-            provider_raw = (model_section.get("provider") or "").strip()
-            provider = provider_raw.lower()
-            default_model = (model_section.get("default") or model_section.get("model") or "").strip()
+            from hermes_cli.config import read_user_config_raw, _normalize_root_model_keys
+            cfg = read_user_config_raw(config_path) or {}
+            if isinstance(cfg, dict):
+                cfg = _normalize_root_model_keys(cfg)
+            else:
+                cfg = {}
+            # Guard: scalar model: (or other non-mapping) must not AttributeError
+            # on .get() — normalize alone does not always reshape a bare string
+            # (#71019 sweeper).
+            model_section = cfg.get("model") if isinstance(cfg, dict) else None
+            if isinstance(model_section, str):
+                provider_raw = ""
+                provider = ""
+                default_model = model_section.strip()
+                model_section = {"default": default_model} if default_model else {}
+            elif isinstance(model_section, dict):
+                provider_raw = (model_section.get("provider") or "").strip()
+                provider = provider_raw.lower()
+                default_model = (
+                    model_section.get("default") or model_section.get("model") or ""
+                ).strip()
+            else:
+                model_section = {}
+                provider_raw = ""
+                provider = ""
+                default_model = ""
 
             known_providers: set = set()
             try:
