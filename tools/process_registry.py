@@ -49,6 +49,8 @@ from typing import Any, Dict, List, Optional
 
 from hermes_cli.config import get_hermes_home
 
+from agent.redact import redact_sensitive_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -2067,7 +2069,14 @@ class ProcessRegistry:
                             s.host_start_time = self._safe_host_start_time(s.pid)
                         entries.append({
                             "session_id": s.id,
-                            "command": s.command,
+                            # Redact inline credentials before persisting to
+                            # disk — the checkpoint file lives under
+                            # ~/.hermes/processes.json with the raw command
+                            # (issue #77484). Recovery only uses command for
+                            # display/logging (the process is already running;
+                            # adoption re-validates the PID, never re-runs the
+                            # command), so masking is lossless.
+                            "command": redact_sensitive_text(s.command, code_file=True),
                             "pid": s.pid,
                             "pid_scope": s.pid_scope,
                             "host_start_time": s.host_start_time,
@@ -2477,6 +2486,20 @@ def _redact_process_result(result: dict) -> dict:
     return result
 
 
+def _redact_process_list(entries: list) -> list:
+    """Redact every entry of a ``process(action=list)`` result.
+
+    ``list_sessions`` returns a LIST of per-process dicts (unlike poll/log/wait
+    which return a single dict), so ``_redact_process_result`` alone can't be
+    applied — map it over the entries. Without this, ``process(action=list)``
+    leaked raw ``command[:200]`` and ``output_preview[-200:]`` including inline
+    secrets (issue #77484).
+    """
+    if not isinstance(entries, list):
+        return entries
+    return [_redact_process_result(e) for e in entries]
+
+
 def _handle_process(args, **kw):
     task_id = kw.get("task_id")
     action = args.get("action", "")
@@ -2493,7 +2516,7 @@ def _handle_process(args, **kw):
         except Exception:
             session_key = ""
         return json.dumps(
-            {"processes": process_registry.list_sessions(task_id=task_id, session_key=session_key or None)},
+            {"processes": _redact_process_list(process_registry.list_sessions(task_id=task_id, session_key=session_key or None))},
             ensure_ascii=False,
         )
     elif action in {"poll", "log", "wait", "kill", "write", "submit", "close"}:

@@ -133,7 +133,11 @@ _PREFIX_PATTERNS = [
 # ENV assignment patterns: KEY=value where KEY contains a secret-like name.
 # Uppercase keys tolerate spaces around "=" (e.g. ``FOO_SECRET = bar``) because
 # an all-caps key is almost never prose/code.
-_SECRET_ENV_NAMES = r"(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)"
+# ``KEY`` alone, ``*_PASS``/``*_PW``, and ``*_KEY`` (not just ``API_KEY``) are
+# secret-shaped too: FAL_KEY, OPENAI_KEY, MYSQL_PASS, DB_PW all leaked verbatim
+# before these alternatives (issue #77484). ``AUTH`` stays so ``AUTH=…`` still
+# masks while not matching plain ``AUTHOR``.
+_SECRET_ENV_NAMES = r"(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|_?PW|CREDENTIAL|AUTH)\b"
 _ENV_ASSIGN_RE = re.compile(
     rf"([A-Z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Z0-9_]{{0,50}})\s*=\s*(['\"]?)(\S+)\2",
 )
@@ -155,7 +159,7 @@ _ENV_ASSIGN_RE = re.compile(
 #      (optionally after ``export``), so conversational ``I have password=foo``
 #      mid-sentence is left alone.
 # The colon-form URL guard (skip when ``://`` present) lives at the call site.
-_SECRET_CFG_NAMES = r"(?:api[ _.\-]?key|token|secret|passwd|password|credential|auth)"
+_SECRET_CFG_NAMES = r"(?:api[ _.\\-]?key|token|secret|passwd|password|credential|auth|key|pass|pw)"
 _CFG_VALUE = r"(['\"]?)([^\s&]+?)\2(?=[\s&]|$)"
 # Linear pre-gate for the _CFG_*_RE subs below: a text with no secret keyword
 # can never match either pattern, so the (potentially backtrack-heavy) subs
@@ -229,8 +233,9 @@ _YAML_ASSIGN_RE = re.compile(
 # match. ALL-CAPS keys keep the legacy embedded matching (``MYTOKEN=…``) — an
 # all-caps key is almost never prose, the same rationale as _ENV_ASSIGN_RE.
 _KEY_KEYWORD_RE = re.compile(
-    r"(?:api|auth|access|refresh|session|secret)[ _.\-]?(?:key|token)"
-    r"|token|secret|passwd|password|credential|auth",
+    r"(?:api|auth|access|refresh|session|secret)[ _.\\-]?(?:key|token)"
+    r"|token|secret|passwd|password|credential|auth"
+    r"|key|pass|pw",
     re.IGNORECASE,
 )
 
@@ -438,6 +443,22 @@ _PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(" + "|".join(_PREFIX_PATTERNS) + r")(?![A-Za-z0-9_-])"
 )
 
+# C0 control chars (except \n and \t, which carry real line structure), C1
+# controls (0x80-0x9F), DEL (0x7F), plus zero-width / format chars. \r is
+# covered by the C0 range (0x0d) but handled separately at the call site
+# (normalized to \n as redundant with \n in CRLF). Dropping \n/\t would merge
+# lines and break the line-anchored _CFG_*_RE passes, so a token split by a
+# raw newline stays split (pathological — real secrets are single-line).
+_HAS_CONTROL_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064]"
+)
+_CONTROL_RE = _HAS_CONTROL_RE
+# \r normalized to \n at the call site (redundant with \n in CRLF).
+_CRLF_RE = re.compile(r"\r\n?")
+# Display-mask strip: EVERY control incl. \n/\t — a masked secret must never
+# emit multiline or tabbed output into config/status/dump display (#55319).
+_DISPLAY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\x80-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064]")
+
 
 def mask_secret(
     value: str,
@@ -479,6 +500,12 @@ def mask_secret(
         >>> mask_secret("long-token", head=6, tail=4, floor=18)
         '***'
     """
+    if not value:
+        return empty
+    # Visible head/tail must not carry control bytes (newline, NUL, DEL, C1)
+    # into config/status/dump output (#55319, #55321). Strip them before
+    # slicing — the length check below then sees the displayable length.
+    value = _DISPLAY_CONTROL_RE.sub("", value)
     if not value:
         return empty
     if len(value) < floor:
@@ -709,6 +736,16 @@ def redact_sensitive_text(
         return text
     if not (force or _REDACT_ENABLED):
         return text
+
+    # Control-char normalization: C0 controls (except \n / \t) and zero-width
+    # chars inside a token make every regex miss — a secret split by \r, ESC,
+    # or \u200b passes through unmasked (issue #77484). They have no display
+    # meaning, so drop them before matching (this is the text we return). \r
+    # is dropped as redundant with \n in CRLF.
+    if _HAS_CONTROL_RE.search(text):
+        text = _CONTROL_RE.sub("", text)
+    if "\r" in text:
+        text = _CRLF_RE.sub("\n", text)
 
     # file_read content shouldn't hit the source-code ENV/JSON false-positive
     # paths either (it's config/data, not log lines).

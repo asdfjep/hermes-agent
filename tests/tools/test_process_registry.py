@@ -903,6 +903,26 @@ class TestCheckpoint:
             data = json.loads(checkpoint.read_text())
             assert data == []
 
+    def test_checkpoint_redacts_command_with_inline_secret(self, registry, tmp_path):
+        """Issue #77484: the checkpoint file persists raw commands; inline
+        credentials (e.g. ``curl -H 'Authorization: Bearer sk-...'``) must be
+        redacted before write. Recovery only uses command for display/logging
+        (the process is already running), so masking is lossless."""
+        checkpoint = tmp_path / "procs.json"
+        with patch("tools.process_registry.CHECKPOINT_PATH", checkpoint):
+            secret = "sk-secret1234567890"
+            command = f"curl -H 'Authorization: Bearer {secret}' http://x"
+            s = _make_session(sid="proc_secret", command=command)
+            s.pid = 12345
+            s.host_start_time = int(time.time())
+            registry._running[s.id] = s
+            registry._write_checkpoint()
+
+            data = json.loads(checkpoint.read_text())
+            assert data[0]["session_id"] == "proc_secret"
+            assert secret not in data[0]["command"]
+            assert data[0]["command"] != command
+
 # =========================================================================
 # Kill process
 # =========================================================================
@@ -962,6 +982,34 @@ class TestProcessToolHandler:
         from tools.process_registry import _handle_process
         result = json.loads(_handle_process({"action": "unknown_action"}))
         assert "error" in result
+
+    def test_list_redacts_command_and_output_preview(self, monkeypatch):
+        """Issue #77484: process(action=list) leaked raw command[:200] and
+        output_preview[-200:] including inline secrets — unlike poll/log/wait
+        which are wrapped in _redact_process_result."""
+        from tools import process_registry as pr
+
+        fake_entries = [
+            {
+                "session_id": "p1",
+                "command": "curl -H 'Authorization: Bearer sk-secret1234567890' http://x",
+                "cwd": "/home/user",
+                "pid": 123,
+                "started_at": "2026-08-03T00:00:00",
+                "uptime_seconds": 5,
+                "status": "running",
+                "output_preview": "token: ghp_abcdef1234567890",
+            }
+        ]
+        monkeypatch.setattr(pr.process_registry, "list_sessions", lambda **kw: fake_entries)
+        result = json.loads(pr._handle_process({"action": "list"}))
+        procs = result["processes"]
+        assert len(procs) == 1
+        assert "sk-secret1234567890" not in procs[0]["command"]
+        assert "ghp_abcdef1234567890" not in procs[0]["output_preview"]
+        # Key structure preserved.
+        assert procs[0]["session_id"] == "p1"
+        assert procs[0]["pid"] == 123
 
 
 # =========================================================================
