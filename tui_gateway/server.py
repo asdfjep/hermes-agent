@@ -1404,24 +1404,47 @@ def _profile_home(profile: str | None) -> Path | None:
 
 
 def _profile_scoped(handler):
-    """Bind ``params['profile']``'s HERMES_HOME around a pet RPC handler.
+    """Bind a profile's home and secret scope around a profile-sensitive RPC.
 
-    Pets are per-profile: ``display.pet.*`` lives in the profile's config.yaml and
-    sprites install under its ``pets/`` dir (both resolve via ``get_hermes_home``).
-    The desktop sends ``profile`` on pet calls so config + pets dir resolve to the
-    focused profile even in app-global remote mode, where one backend serves every
-    profile. No-op for the launch profile (own-profile backends already resolve it).
+    App-global clients usually send ``params['profile']``. Session-bound calls
+    such as ``session.usage`` may only send ``session_id``, so fall back to the
+    stored session profile instead of resolving credentials from the launch
+    profile. This keeps account/usage data isolated across profiles.
     """
 
     def wrapper(rid, params):
-        home = _profile_home(params.get("profile") if isinstance(params, dict) else None)
+        params = params if isinstance(params, dict) else {}
+        requested_profile = str(params.get("profile") or "").strip()
+        session = _sessions.get(params.get("session_id") or "")
+        stored_home = (session or {}).get("profile_home")
+        if stored_home:
+            candidate = Path(stored_home)
+            if not candidate.exists():
+                return _err(rid, 5031, "profile context unavailable")
+            home = candidate
+        else:
+            home = _profile_home(requested_profile or None)
+            if home is None and requested_profile and requested_profile != _current_profile_name():
+                return _err(rid, 5031, "profile context unavailable")
         if home is None:
             return handler(rid, params)
-        token = set_hermes_home_override(home)
+
+        try:
+            home_token = set_hermes_home_override(home)
+        except Exception:
+            logger.debug("profile home override unavailable", exc_info=True)
+            return _err(rid, 5031, "profile context unavailable")
+        try:
+            secret_token = set_secret_scope(build_profile_secret_scope(home))
+        except Exception:
+            logger.debug("profile secret scope unavailable", exc_info=True)
+            reset_hermes_home_override(home_token)
+            return _err(rid, 5031, "profile context unavailable")
         try:
             return handler(rid, params)
         finally:
-            reset_hermes_home_override(token)
+            reset_secret_scope(secret_token)
+            reset_hermes_home_override(home_token)
 
     return wrapper
 
