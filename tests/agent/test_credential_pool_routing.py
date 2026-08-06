@@ -372,6 +372,16 @@ class TestFailureAttribution:
 
     def _make_pool(self, tmp_path, monkeypatch, entries):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+        # Isolate singleton-credential seeding from the developer's real
+        # environment: load_pool('anthropic') calls _seed_from_singletons(),
+        # which reads ambient sources like ~/.claude/.credentials.json
+        # (claude_code). If HOME/USERPROFILE are left pointing at the real
+        # home, a genuine credential gets seeded ON TOP of the manual entries
+        # this test writes, silently enlarging a single-entry pool to 2+ and
+        # defeating the single-entry escape guard. Point both at an empty temp
+        # dir so the test only ever exercises the entries it declares.
+        monkeypatch.setenv("HOME", str(tmp_path / "fake_home"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "fake_home"))
         hermes_home = tmp_path / "hermes"
         hermes_home.mkdir(parents=True, exist_ok=True)
         (hermes_home / "auth.json").write_text(

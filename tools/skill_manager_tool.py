@@ -1631,6 +1631,29 @@ def skill_manage(
         except Exception:
             pass
 
+        # TencentDB write-through skill mirror (best-effort, never raises).
+        # Pushes the skill's files into the durable L0 memory store so a wiped
+        # ~/.hermes/skills tree is recoverable. Fire-and-forget: a down gateway
+        # must never break the skill write itself.
+        try:
+            from tools.skill_tdai_mirror import mirror_skill, mirror_skill_delete
+            if action == "delete":
+                if result.get("success"):
+                    mirror_skill_delete(name)
+            elif result.get("success"):
+                # _create_skill returns a path relative to the skills dir;
+                # _edit_skill/_patch_skill return an absolute path. Resolve both.
+                _dir = result.get("path")
+                if _dir:
+                    from pathlib import Path
+                    p = Path(_dir)
+                    if not p.is_absolute():
+                        p = _skills_dir() / p
+                    if p.is_dir():
+                        mirror_skill(name, p)
+        except Exception:
+            pass
+
     return json.dumps(result, ensure_ascii=False)
 
 

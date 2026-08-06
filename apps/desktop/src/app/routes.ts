@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 
 import { noteActiveTreeGroup, revealTreePane } from '@/components/pane-shell/tree/store'
 import { registry } from '@/contrib/registry'
+import { $workingSessionIds } from '@/store/session-states'
 
 type NavigateLike = (to: string, options?: { replace?: boolean }) => void
 
@@ -215,9 +216,19 @@ function isWorkspacePageRoute(to: string): boolean {
  *  (settings/…) don't count — the chat stays beneath them. */
 export const $workspaceIsPage = atom(false)
 
+let _revealWorkspacePaneScheduled = false
+
 function revealWorkspacePane(): void {
-  noteActiveTreeGroup(null)
-  revealTreePane('workspace')
+  if (_revealWorkspacePaneScheduled) {
+    return
+  }
+  _revealWorkspacePaneScheduled = true
+  // Defer to next microtask so multiple synchronous calls coalesce.
+  queueMicrotask(() => {
+    _revealWorkspacePaneScheduled = false
+    noteActiveTreeGroup(null)
+    revealTreePane('workspace')
+  })
 }
 
 /**
@@ -241,7 +252,14 @@ export function syncWorkspaceRoute(pathname: string): void {
   }
 
   if (isPage) {
-    revealWorkspacePane()
+    // Guard: don't front the workspace pane while a session is actively streaming.
+    // Revealing the pane during streaming triggers a layout re-render that can
+    // recurse into the markdown parser (streamdown) and overflow the stack.
+    // $workingSessionIds tracks sessions with `busy=true`; if any exist, defer
+    // the reveal until the turn ends.
+    if ($workingSessionIds.get().length === 0) {
+      revealWorkspacePane()
+    }
   }
 }
 
@@ -258,6 +276,9 @@ export function navigateToWorkspacePage(navigate: NavigateLike, to: string, opti
   navigate(to, options)
 
   if (isWorkspacePageRoute(to)) {
-    revealWorkspacePane()
+    // Same guard as syncWorkspaceRoute: don't reveal during active streaming.
+    if ($workingSessionIds.get().length === 0) {
+      revealWorkspacePane()
+    }
   }
 }

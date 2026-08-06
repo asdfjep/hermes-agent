@@ -31,6 +31,8 @@ import {
   syncWorkspaceRoute
 } from './routes'
 
+import { $workingSessionIds } from '@/store/session-states'
+
 vi.mock('@/components/pane-shell/tree/store', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   noteActiveTreeGroup: vi.fn(),
@@ -54,6 +56,11 @@ function contributeRoute(): () => void {
 const fronted = () =>
   vi.mocked(revealTreePane).mock.calls.some(([pane]) => pane === 'workspace') &&
   vi.mocked(noteActiveTreeGroup).mock.calls.some(([group]) => group === null)
+
+/** Flush pending microtasks (queueMicrotask callbacks). */
+const flushMicrotasks = () => new Promise<void>(resolve => {
+  queueMicrotask(() => resolve())
+})
 
 beforeEach(() => {
   vi.mocked(revealTreePane).mockClear()
@@ -97,36 +104,43 @@ describe('classification of targets carrying a query', () => {
 })
 
 describe('syncWorkspaceRoute', () => {
-  it('publishes and fronts on a page route', () => {
+  it('publishes and fronts on a page route', async () => {
     syncWorkspaceRoute(SKILLS_ROUTE)
 
+    await flushMicrotasks()
+
     expect($workspaceIsPage.get()).toBe(true)
     expect(fronted()).toBe(true)
   })
 
-  it('fronts on a page route reached with a query', () => {
+  it('fronts on a page route reached with a query', async () => {
     syncWorkspaceRoute(`${SKILLS_ROUTE}?tab=mcp`)
 
+    await flushMicrotasks()
+
     expect($workspaceIsPage.get()).toBe(true)
     expect(fronted()).toBe(true)
   })
 
-  it('fronts when moving between two pages — the atom never changes, the tab must', () => {
+  it('fronts when moving between two pages — the atom never changes, the tab must', async () => {
     syncWorkspaceRoute(ARTIFACTS_ROUTE)
+    await flushMicrotasks()
     vi.mocked(revealTreePane).mockClear()
     vi.mocked(noteActiveTreeGroup).mockClear()
 
     syncWorkspaceRoute(MESSAGING_ROUTE)
+    await flushMicrotasks()
 
     expect($workspaceIsPage.get()).toBe(true)
     expect(fronted()).toBe(true)
   })
 
-  it('fronts on a contributed page route', () => {
+  it('fronts on a contributed page route', async () => {
     const dispose = contributeRoute()
 
     try {
       syncWorkspaceRoute(CONTRIBUTED_ROUTE)
+      await flushMicrotasks()
 
       expect(appViewForPath(CONTRIBUTED_ROUTE)).toBe('extension')
       expect(fronted()).toBe(true)
@@ -151,10 +165,12 @@ describe('syncWorkspaceRoute', () => {
 })
 
 describe('navigateToWorkspacePage', () => {
-  it('navigates and fronts, so a re-click on the page you are already on still shows it', () => {
+  it('navigates and fronts, so a re-click on the page you are already on still shows it', async () => {
     const navigate = vi.fn()
 
     navigateToWorkspacePage(navigate, SKILLS_ROUTE)
+
+    await flushMicrotasks()
 
     expect(navigate).toHaveBeenCalledWith(SKILLS_ROUTE, undefined)
     expect(fronted()).toBe(true)
@@ -162,8 +178,10 @@ describe('navigateToWorkspacePage', () => {
 
   it.each([`${SKILLS_ROUTE}?tab=skills`, `${SKILLS_ROUTE}?tab=toolsets`, `${SKILLS_ROUTE}?tab=mcp&server=ctx7`])(
     'fronts for the palette target %s',
-    to => {
+    async to => {
       navigateToWorkspacePage(vi.fn(), to)
+
+      await flushMicrotasks()
 
       expect(fronted()).toBe(true)
     }
