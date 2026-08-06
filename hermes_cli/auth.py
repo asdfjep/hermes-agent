@@ -1366,26 +1366,49 @@ def _load_provider_state_with_source(
 
 
 @contextmanager
-def _provider_state_transaction(provider_id: str):
+def _provider_state_transaction(
+    provider_id: str,
+    timeout_seconds: float = AUTH_LOCK_TIMEOUT_SECONDS,
+    *,
+    expected_source_path: Optional[Path] = None,
+):
     """Lock the active auth store and any global fallback source in order.
 
-    Profile-backed refresh paths must take the global auth-store lock before
-    any provider-specific shared-store lock. Re-reading the source after the
-    target lock is acquired prevents both stale refreshes and whole-file lost
-    updates without inverting the documented auth -> shared lock order.
+    Profile-backed refresh paths must take the active auth-store lock before
+    any fallback source-store lock. Re-reading the source after the target
+    lock is acquired prevents both stale refreshes and whole-file lost updates
+    without inverting the documented active -> source lock order. A caller
+    that already knows an entry's owner may pin ``expected_source_path`` so a
+    removed or newly shadowed singleton cannot silently change ownership.
     """
-    with _auth_store_lock():
+    with _auth_store_lock(timeout_seconds=timeout_seconds):
         auth_store = _load_auth_store()
-        state, source_path = _load_provider_state_with_source(
-            auth_store,
-            provider_id,
-        )
         active_path = _auth_file_path()
+        if expected_source_path is not None:
+            source_path = Path(expected_source_path)
+            if _same_path(source_path, active_path):
+                providers = auth_store.get("providers")
+                raw_state = (
+                    providers.get(provider_id)
+                    if isinstance(providers, dict)
+                    else None
+                )
+                state = dict(raw_state) if isinstance(raw_state, dict) else None
+            else:
+                state = None
+        else:
+            state, source_path = _load_provider_state_with_source(
+                auth_store,
+                provider_id,
+            )
         if source_path is None or _same_path(source_path, active_path):
             yield auth_store, state, source_path
             return
 
-        with _auth_store_lock(target_path=source_path):
+        with _auth_store_lock(
+            timeout_seconds=timeout_seconds,
+            target_path=source_path,
+        ):
             source_store = _load_auth_store(source_path)
             source_providers = source_store.get("providers")
             source_state = None
@@ -1533,7 +1556,47 @@ def is_runtime_provider_routable(provider_id: str) -> bool:
     return True
 
 
-def read_credential_pool(provider_id: Optional[str] = None) -> Dict[str, Any]:
+class _SourceOwnedCredentialPoolRow(dict):
+    """Dictionary payload with trusted, runtime-only owner provenance."""
+
+    _source_store_path: Path
+
+
+def _source_owned_pool_rows(
+    provider_id: str,
+    entries: List[Any],
+    source_path: Optional[Path],
+) -> List[Any]:
+    """Annotate trusted global Codex fallback rows without changing JSON data."""
+    if provider_id != "openai-codex" or source_path is None:
+        return list(entries)
+    annotated: List[Any] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            annotated.append(entry)
+            continue
+        row = _SourceOwnedCredentialPoolRow(entry)
+        row._source_store_path = source_path
+        annotated.append(row)
+    return annotated
+
+
+def _credential_pool_row_source_path(payload: Any) -> Optional[Path]:
+    """Return provenance only for rows created by the trusted fallback reader."""
+    if not isinstance(payload, _SourceOwnedCredentialPoolRow):
+        return None
+    source_path = getattr(payload, "_source_store_path", None)
+    global_path = _global_auth_file_path()
+    if (
+        not isinstance(source_path, Path)
+        or global_path is None
+        or not _same_path(source_path, global_path)
+    ):
+        return None
+    return global_path
+
+
+def read_credential_pool(provider_id: Optional[str] = None) -> Any:
     """Return the persisted credential pool, or one provider slice.
 
     In profile mode, the profile's credential pool is authoritative. If a
@@ -1555,6 +1618,7 @@ def read_credential_pool(provider_id: Optional[str] = None) -> Dict[str, Any]:
         pool = {}
 
     global_pool: Dict[str, Any] = {}
+    global_path = _global_auth_file_path()
     global_store = _load_global_auth_store()
     maybe_global_pool = global_store.get("credential_pool") if global_store else None
     if isinstance(maybe_global_pool, dict):
@@ -1569,7 +1633,11 @@ def read_credential_pool(provider_id: Optional[str] = None) -> Dict[str, Any]:
             existing = merged.get(gp_key)
             if isinstance(existing, list) and existing:
                 continue
-            merged[gp_key] = list(gp_entries)
+            merged[gp_key] = _source_owned_pool_rows(
+                gp_key,
+                gp_entries,
+                global_path,
+            )
         return merged
 
     provider_entries = pool.get(provider_id)
@@ -1577,7 +1645,11 @@ def read_credential_pool(provider_id: Optional[str] = None) -> Dict[str, Any]:
         return list(provider_entries)
     # Profile has no entries for this provider — fall back to global.
     global_entries = global_pool.get(provider_id)
-    return list(global_entries) if isinstance(global_entries, list) else []
+    return (
+        _source_owned_pool_rows(provider_id, global_entries, global_path)
+        if isinstance(global_entries, list)
+        else []
+    )
 
 
 _POOL_STATUS_FIELDS = (
@@ -1601,11 +1673,12 @@ def _merge_disk_cooldown_state(
     predate another process marking the same credential exhausted or dead
     (last-writer-wins lost update).  Without this merge, process B's later
     rewrite resurrects a rate-limited key as healthy and both processes
-    resume hammering it.  Adopt the on-disk status fields only when they are
-    strictly more recent (by ``last_status_at``) AND still binding — a DEAD
-    marker, or an EXHAUSTED cooldown that has not yet expired.  Expired
-    cooldowns are not resurrected, so the pool's own expiry-clear (which
-    resets ``last_status_at`` to None) is never overridden.
+    resume hammering it. Adopt on-disk status fields when they are still
+    binding and either newer (by ``last_status_at``) or terminal for the same
+    token chain: a DEAD marker, or an EXHAUSTED cooldown that has not yet
+    expired. Expired cooldowns are not
+    resurrected, so the pool's own expiry-clear (which resets
+    ``last_status_at`` to None) is never overridden.
     """
     if not isinstance(disk_entry, dict):
         return entry
@@ -1629,9 +1702,23 @@ def _merge_disk_cooldown_state(
         disk_access = disk_entry.get("access_token") or ""
         if mem_access and disk_access and mem_access != disk_access:
             return entry
+        mem_refresh = entry.get("refresh_token") or ""
+        disk_refresh = disk_entry.get("refresh_token") or ""
+        if mem_refresh and disk_refresh and mem_refresh != disk_refresh:
+            return entry
         disk_ts = _parse_absolute_timestamp(disk_entry.get("last_status_at")) or 0.0
         mem_ts = _parse_absolute_timestamp(entry.get("last_status_at")) or 0.0
-        if disk_ts <= mem_ts:
+        mem_status = entry.get("last_status")
+        # DEAD is terminal for one token chain. A later non-terminal snapshot
+        # cannot downgrade it; only fresh credentials (handled above) or an
+        # explicit reset path may clear it.
+        if disk_status == STATUS_DEAD and mem_status != STATUS_DEAD:
+            keep_disk = True
+        elif mem_status == STATUS_DEAD and disk_status != STATUS_DEAD:
+            return entry
+        else:
+            keep_disk = disk_ts > mem_ts
+        if not keep_disk:
             return entry
         if disk_status == STATUS_EXHAUSTED:
             until = _exhausted_until(
@@ -3715,12 +3802,24 @@ def _sync_codex_pool_entries(
         entry["last_error_reset_at"] = None
 
 
-def _save_codex_tokens(tokens: Dict[str, str], last_refresh: str = None, label: str = None) -> None:
-    """Save Codex OAuth tokens to Hermes auth store (~/.hermes/auth.json)."""
+def _save_codex_tokens(
+    tokens: Dict[str, str],
+    last_refresh: Optional[str] = None,
+    label: Optional[str] = None,
+    *,
+    source_path: Optional[Path] = None,
+    set_active: bool = True,
+) -> None:
+    """Save Codex tokens locally, or back to an explicit credential source.
+
+    Interactive login/add callers keep ``set_active=True``. Runtime refresh
+    and recovery callers pass ``False`` because token maintenance is not a
+    provider-selection action.
+    """
     if last_refresh is None:
         last_refresh = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    with _auth_store_lock():
-        auth_store = _load_auth_store()
+    with _auth_store_lock(target_path=source_path):
+        auth_store = _load_auth_store(source_path)
         state = _load_provider_state(auth_store, "openai-codex") or {}
         # Capture the previous singleton tokens BEFORE overwriting them.  The
         # pool-sync step uses this to distinguish legacy singleton-aliases
@@ -3733,17 +3832,26 @@ def _save_codex_tokens(tokens: Dict[str, str], last_refresh: str = None, label: 
         state["auth_mode"] = "chatgpt"
         if label and str(label).strip():
             state["label"] = str(label).strip()
-        _save_provider_state(auth_store, "openai-codex", state)
+        _store_provider_state(
+            auth_store,
+            "openai-codex",
+            state,
+            set_active=set_active,
+        )
         _sync_codex_pool_entries(
             auth_store,
             tokens,
             last_refresh,
             previous_singleton_tokens=previous_singleton_tokens,
         )
-        _save_auth_store(auth_store)
+        _save_auth_store(auth_store, target_path=source_path)
 
 
-def _recover_codex_tokens_from_cli(reason: str) -> Optional[Dict[str, str]]:
+def _recover_codex_tokens_from_cli(
+    reason: str,
+    *,
+    source_path: Optional[Path] = None,
+) -> Optional[Dict[str, str]]:
     """Adopt a valid Codex CLI token pair into Hermes auth, if available."""
     imported = _import_codex_cli_tokens()
     # Require BOTH tokens before adopting: persisting a payload without a
@@ -3755,7 +3863,7 @@ def _recover_codex_tokens_from_cli(reason: str) -> Optional[Dict[str, str]]:
     ):
         return None
     logger.info("Codex auth recovered from Codex CLI auth.json (%s).", reason)
-    _save_codex_tokens(imported)
+    _save_codex_tokens(imported, source_path=source_path, set_active=False)
     return dict(imported)
 
 
@@ -3896,6 +4004,8 @@ def refresh_codex_oauth_pure(
 def _refresh_codex_auth_tokens(
     tokens: Dict[str, str],
     timeout_seconds: float,
+    *,
+    source_path: Optional[Path] = None,
 ) -> Dict[str, str]:
     """Refresh Codex access token using the refresh token.
     
@@ -3923,7 +4033,8 @@ def _refresh_codex_auth_tokens(
         if not getattr(exc, "relogin_required", False):
             raise
         imported = _recover_codex_tokens_from_cli(
-            f"refresh_token rejected: {getattr(exc, 'code', None) or 'auth_error'}"
+            f"refresh_token rejected: {getattr(exc, 'code', None) or 'auth_error'}",
+            source_path=source_path,
         )
         if not imported:
             raise
@@ -3933,7 +4044,11 @@ def _refresh_codex_auth_tokens(
     updated_tokens["access_token"] = refreshed["access_token"]
     updated_tokens["refresh_token"] = refreshed["refresh_token"]
 
-    _save_codex_tokens(updated_tokens)
+    _save_codex_tokens(
+        updated_tokens,
+        source_path=source_path,
+        set_active=False,
+    )
     return updated_tokens
 
 
@@ -3998,11 +4113,45 @@ def resolve_codex_runtime_credentials(
             "codex_auth_missing_refresh_token",
             "codex_auth_invalid_shape",
         }:
-            imported = _recover_codex_tokens_from_cli(str(getattr(exc, "code", None) or "auth_error"))
-            if imported:
-                data = {"tokens": imported, "last_refresh": imported.get("last_refresh")}
-            else:
-                data = None
+            with _provider_state_transaction("openai-codex") as (
+                _auth_store,
+                _state,
+                state_source_path,
+            ):
+                # The pre-lock error is only a hint. Another writer may have
+                # repaired the owning store before this transaction acquired
+                # its source lock, so re-read and revalidate before importing
+                # CLI tokens over the top of that fresh chain.
+                try:
+                    data = _read_codex_tokens(_lock=False)
+                except AuthError as locked_exc:
+                    read_error = locked_exc
+                    if (
+                        getattr(locked_exc, "relogin_required", False)
+                        and getattr(locked_exc, "code", None)
+                        in {
+                            "codex_auth_missing_access_token",
+                            "codex_auth_missing_refresh_token",
+                            "codex_auth_invalid_shape",
+                        }
+                    ):
+                        imported = _recover_codex_tokens_from_cli(
+                            str(
+                                getattr(locked_exc, "code", None)
+                                or "auth_error"
+                            ),
+                            source_path=state_source_path,
+                        )
+                        data = (
+                            {
+                                "tokens": imported,
+                                "last_refresh": imported.get("last_refresh"),
+                            }
+                            if imported
+                            else None
+                        )
+                    else:
+                        data = None
         else:
             data = None
 
@@ -4086,8 +4235,19 @@ def resolve_codex_runtime_credentials(
     if (not should_refresh) and refresh_if_expiring:
         should_refresh = _codex_access_token_is_expiring(access_token, refresh_skew_seconds)
     if should_refresh:
-        # Re-read under lock to avoid racing with other Hermes processes
-        with _auth_store_lock(timeout_seconds=max(float(AUTH_LOCK_TIMEOUT_SECONDS), refresh_timeout_seconds + 5.0)):
+        # Re-read under the owning store's lock to avoid racing with other
+        # Hermes processes and persist rotating refresh tokens to that source.
+        with _provider_state_transaction(
+            "openai-codex",
+            timeout_seconds=max(
+                float(AUTH_LOCK_TIMEOUT_SECONDS),
+                refresh_timeout_seconds + 5.0,
+            ),
+        ) as (
+            _auth_store,
+            _state,
+            state_source_path,
+        ):
             data = _read_codex_tokens(_lock=False)
             tokens = dict(data["tokens"])
             access_token = str(tokens.get("access_token", "") or "").strip()
@@ -4097,7 +4257,11 @@ def resolve_codex_runtime_credentials(
                 should_refresh = _codex_access_token_is_expiring(access_token, refresh_skew_seconds)
 
             if should_refresh:
-                tokens = _refresh_codex_auth_tokens(tokens, refresh_timeout_seconds)
+                tokens = _refresh_codex_auth_tokens(
+                    tokens,
+                    refresh_timeout_seconds,
+                    source_path=state_source_path,
+                )
                 access_token = str(tokens.get("access_token", "") or "").strip()
 
     base_url = (

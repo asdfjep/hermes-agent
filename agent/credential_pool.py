@@ -28,13 +28,11 @@ from hermes_cli.auth import (
     _auth_store_lock,
     _codex_access_token_is_expiring,
     _decode_jwt_claims,
-    _global_auth_file_path,
     _load_auth_store,
     _load_provider_state,
     _load_provider_state_with_source,
     _resolve_kimi_base_url,
     _resolve_zai_base_url,
-    _same_path,
     _save_auth_store,
     _save_provider_state,
     _store_provider_state,
@@ -207,6 +205,10 @@ class PooledCredential:
     agent_key_expires_at: Optional[str] = None
     request_count: int = 0
     extra: Dict[str, Any] = None  # type: ignore[assignment]
+    # Runtime-only owner for a singleton borrowed from another auth store.
+    # Never hydrate or serialize this path: it is process-local routing state,
+    # not part of the public credential-pool schema.
+    source_store_path: Optional[Path] = None
 
     def __post_init__(self):
         if self.extra is None:
@@ -224,7 +226,11 @@ class PooledCredential:
 
     @classmethod
     def from_dict(cls, provider: str, payload: Dict[str, Any]) -> "PooledCredential":
-        field_names = {f.name for f in fields(cls) if f.name != "provider"}
+        field_names = {
+            f.name
+            for f in fields(cls)
+            if f.name not in {"provider", "source_store_path"}
+        }
         data = {k: payload.get(k) for k in field_names if k in payload}
         # Rehydrated last_status_at may be an ISO string from to_dict() — normalize to float epoch
         if "last_status_at" in data and isinstance(data["last_status_at"], str):
@@ -250,7 +256,7 @@ class PooledCredential:
         }
         result: Dict[str, Any] = {}
         for field_def in fields(self):
-            if field_def.name in {"provider", "extra"}:
+            if field_def.name in {"provider", "extra", "source_store_path"}:
                 continue
             value = getattr(self, field_def.name)
             if value is not None or field_def.name in _ALWAYS_EMIT:
@@ -289,6 +295,16 @@ class PooledCredential:
         return self.base_url
 
 
+@dataclass(frozen=True)
+class _TrustedCodexSourceOwner:
+    """Pool-private provenance for a root-fallback Codex row."""
+
+    source_path: Path
+    owner_kind: str
+    entry_id: str
+    source: str
+
+
 def label_from_token(token: str, fallback: str) -> str:
     claims = _decode_jwt_claims(token)
     for key in ("email", "preferred_username", "upn"):
@@ -305,6 +321,11 @@ def _next_priority(entries: List[PooledCredential]) -> int:
 def _is_manual_source(source: str) -> bool:
     normalized = (source or "").strip().lower()
     return normalized == SOURCE_MANUAL or normalized.startswith(f"{SOURCE_MANUAL}:")
+
+
+def _is_source_owned_elsewhere(entry: PooledCredential) -> bool:
+    """Return whether an entry is a read-only alias owned by another store."""
+    return entry.source_store_path is not None
 
 
 def _exhausted_ttl(
@@ -642,6 +663,14 @@ class CredentialPool:
         # serializes its pool mutations. In-lock callers re-acquire
         # reentrantly at negligible cost.
         self._lock = threading.RLock()
+        self._persist_lock = threading.Lock()
+        # Persist only entries changed by this pool instance. Borrowed rows are
+        # snapshots of another auth store; rewriting every snapshot on an
+        # unrelated local change can erase a newer owner cooldown/quarantine.
+        self._dirty_entry_ids: Set[str] = set()
+        self._pending_removed_entries: List[PooledCredential] = []
+        self._trusted_codex_source_owners: Dict[int, _TrustedCodexSourceOwner] = {}
+        self._source_status_reset_ids: Set[str] = set()
         self._active_leases: Dict[str, int] = {}
         self._max_concurrent = DEFAULT_MAX_CONCURRENT_PER_CREDENTIAL
         # Monotonic timestamp of the last "no available entries" log, used to
@@ -659,6 +688,108 @@ class CredentialPool:
         # entry is identified or an escape path returns None.
         self._unmatched_rotation_streak: int = 0
 
+    @staticmethod
+    def _same_store_path(left: Path, right: Path) -> bool:
+        try:
+            return left.expanduser().resolve() == right.expanduser().resolve()
+        except (OSError, RuntimeError):
+            return left.expanduser() == right.expanduser()
+
+    def _trust_codex_source_owner(
+        self,
+        entry: PooledCredential,
+        *,
+        owner_kind: str,
+    ) -> bool:
+        """Register trusted root-fallback provenance issued during loading."""
+        if self.provider != "openai-codex" or owner_kind not in {"singleton", "pool"}:
+            return False
+        source_path = entry.source_store_path
+        if source_path is None:
+            return False
+        try:
+            global_path = auth_mod._global_auth_file_path()
+            active_path = auth_mod._auth_file_path()
+        except Exception:
+            return False
+        if global_path is None:
+            return False
+        if not self._same_store_path(source_path, global_path):
+            return False
+        if self._same_store_path(source_path, active_path):
+            return False
+        self._trusted_codex_source_owners[id(entry)] = _TrustedCodexSourceOwner(
+            source_path=source_path,
+            owner_kind=owner_kind,
+            entry_id=entry.id,
+            source=entry.source,
+        )
+        return True
+
+    def _trusted_codex_source_owner(
+        self, entry: PooledCredential
+    ) -> Optional[_TrustedCodexSourceOwner]:
+        owner = self._trusted_codex_source_owners.get(id(entry))
+        if owner is None:
+            return None
+        source_path = entry.source_store_path
+        if (
+            source_path is None
+            or owner.entry_id != entry.id
+            or owner.source != entry.source
+            or not self._same_store_path(owner.source_path, source_path)
+        ):
+            return None
+        try:
+            global_path = auth_mod._global_auth_file_path()
+            active_path = auth_mod._auth_file_path()
+        except Exception:
+            return None
+        if global_path is None:
+            return None
+        if not self._same_store_path(owner.source_path, global_path):
+            return None
+        if self._same_store_path(owner.source_path, active_path):
+            return None
+        return owner
+
+    def _is_trusted_codex_source_owned(self, entry: PooledCredential) -> bool:
+        return self._trusted_codex_source_owner(entry) is not None
+
+    @staticmethod
+    def _entry_tokens_match(
+        current: PooledCredential, expected: PooledCredential
+    ) -> bool:
+        return (
+            current.id == expected.id
+            and current.source == expected.source
+            and current.access_token == expected.access_token
+            and current.refresh_token == expected.refresh_token
+        )
+
+    def _forget_trusted_codex_source_owner(self, entry: PooledCredential) -> None:
+        self._trusted_codex_source_owners.pop(id(entry), None)
+
+    def _validate_source_owned_codex_entries(
+        self,
+        entry_ids: Optional[Set[str]] = None,
+    ) -> Set[str]:
+        """Validate borrowed snapshots without holding the pool lock."""
+        if self.provider != "openai-codex":
+            return set()
+        with self._lock:
+            snapshots = [
+                entry
+                for entry in self._entries
+                if (entry_ids is None or entry.id in entry_ids)
+                and self._is_trusted_codex_source_owned(entry)
+            ]
+        failed: Set[str] = set()
+        for entry in snapshots:
+            if self._sync_source_owned_codex_entry(entry) is None:
+                failed.add(entry.id)
+        return failed
+
     def has_credentials(self) -> bool:
         with self._lock:
             return bool(self._entries)
@@ -670,9 +801,14 @@ class CredentialPool:
         # run under ``self._lock`` like every other caller (``select`` etc.),
         # otherwise a status probe here can race a concurrent ``select`` /
         # rotation and tear ``self._entries`` or double-write auth.json.
+        failed_source_ids = self._validate_source_owned_codex_entries()
         with self._lock:
-            available, _pending = self._available_entries()
-            return bool(available)
+            available, _pending = self._available_entries(
+                excluded_source_ids=failed_source_ids,
+            )
+            result = bool(available)
+        self._persist_pending_changes()
+        return result
 
     def next_available_at(self) -> Optional[float]:
         """Earliest epoch time (seconds) any entry re-enters rotation.
@@ -689,25 +825,34 @@ class CredentialPool:
         is exactly why this must run under ``self._lock`` like every other
         ``_available_entries`` caller (see the comment on ``has_available``).
         """
+        failed_source_ids = self._validate_source_owned_codex_entries()
         with self._lock:
-            available, _pending = self._available_entries()
+            available, _pending = self._available_entries(
+                excluded_source_ids=failed_source_ids,
+            )
             if available:
-                return None
-            # Mirror _available_entries: if the pool has no other credential
-            # to rotate to, the sole entry's transient throttle cools down in
-            # seconds — next_available_at must report that shorter window too,
-            # or the fallback restore gate waits an hour for a 60s cooldown.
-            sole_credential = sum(
-                1 for e in self._entries if e.last_status != STATUS_DEAD
-            ) <= 1
-            candidates: List[float] = []
-            for entry in self._entries:
-                if entry.last_status != STATUS_EXHAUSTED:
-                    continue
-                until = _exhausted_until(entry, sole_credential=sole_credential)
-                if until is not None:
-                    candidates.append(until)
-            return min(candidates) if candidates else None
+                result = None
+            else:
+                # Mirror _available_entries: if the pool has no other credential
+                # to rotate to, the sole entry's transient throttle cools down in
+                # seconds — next_available_at must report that shorter window too,
+                # or the fallback restore gate waits an hour for a 60s cooldown.
+                sole_credential = sum(
+                    1 for e in self._entries if e.last_status != STATUS_DEAD
+                ) <= 1
+                candidates: List[float] = []
+                for entry in self._entries:
+                    if entry.last_status != STATUS_EXHAUSTED:
+                        continue
+                    until = _exhausted_until(
+                        entry,
+                        sole_credential=sole_credential,
+                    )
+                    if until is not None:
+                        candidates.append(until)
+                result = min(candidates) if candidates else None
+        self._persist_pending_changes()
+        return result
 
     def entries(self) -> List[PooledCredential]:
         with self._lock:
@@ -719,6 +864,17 @@ class CredentialPool:
         return next((entry for entry in self._entries if entry.id == self._current_id), None)
 
     def current(self) -> Optional[PooledCredential]:
+        with self._lock:
+            current = self._current_unlocked()
+        if current is not None and self._is_trusted_codex_source_owned(current):
+            synced = self._sync_source_owned_codex_entry(current)
+            if synced is None:
+                return None
+            with self._lock:
+                latest = self._current_unlocked()
+                if latest is None or not self._entry_tokens_match(latest, synced):
+                    return None
+                return latest
         with self._lock:
             return self._current_unlocked()
 
@@ -744,8 +900,14 @@ class CredentialPool:
             ]
             return matches[0].id if len(matches) == 1 else None
 
-    def _replace_entry(self, old: PooledCredential, new: PooledCredential) -> None:
-        """Swap an entry in-place by id, preserving sort order.
+    def _replace_entry(
+        self,
+        old: PooledCredential,
+        new: PooledCredential,
+        *,
+        mark_dirty: bool = True,
+    ) -> Optional[PooledCredential]:
+        """Swap an entry only while its id and credential chain still match.
 
         Self-locking (RLock) so the deferred refresh path — which
         deliberately runs outside the pool lock — cannot tear
@@ -754,18 +916,122 @@ class CredentialPool:
         with self._lock:
             for idx, entry in enumerate(self._entries):
                 if entry.id == old.id:
+                    if not self._entry_tokens_match(entry, old):
+                        return entry
+                    owner = self._trusted_codex_source_owner(entry)
                     self._entries[idx] = new
-                    return
+                    if owner is not None:
+                        self._trusted_codex_source_owners.pop(id(entry), None)
+                        if (
+                            new.id == owner.entry_id
+                            and new.source == owner.source
+                            and new.source_store_path is not None
+                            and self._same_store_path(
+                                new.source_store_path,
+                                owner.source_path,
+                            )
+                        ):
+                            self._trusted_codex_source_owners[id(new)] = owner
+                    if mark_dirty and old != new:
+                        self._dirty_entry_ids.add(new.id)
+                    return new
+            return None
 
-    def _persist(self, *, removed_ids: Optional[List[str]] = None) -> None:
-        # Self-locking (RLock): snapshotting self._entries must not race a
-        # concurrent rotation when called from the deferred refresh path.
+    def _persist(
+        self,
+        *,
+        removed_ids: Optional[List[str]] = None,
+        removed_entries: Optional[List[PooledCredential]] = None,
+    ) -> None:
+        # Auth transactions and file writes deliberately happen without the
+        # pool lock. Source refresh takes auth locks first and then replaces an
+        # in-memory row; holding the pool lock here would invert that order.
+        with self._persist_lock:
+            with self._lock:
+                validate_ids = {
+                    entry.id
+                    for entry in self._entries
+                    if self._is_trusted_codex_source_owned(entry)
+                    and entry.id not in self._dirty_entry_ids
+                }
+            if validate_ids:
+                self._validate_source_owned_codex_entries(validate_ids)
+
+            with self._lock:
+                pending_removed = list(self._pending_removed_entries)
+                all_removed = pending_removed + list(removed_entries or [])
+                entries_snapshot = list(self._entries)
+                entries_by_id = {entry.id: entry for entry in entries_snapshot}
+                dirty_entries = [
+                    entries_by_id[entry_id]
+                    for entry_id in self._dirty_entry_ids
+                    if entry_id in entries_by_id
+                ]
+                source_dirty = [
+                    entry
+                    for entry in dirty_entries
+                    if self._is_trusted_codex_source_owned(entry)
+                ]
+                local_dirty = any(
+                    not self._is_trusted_codex_source_owned(entry)
+                    for entry in dirty_entries
+                )
+                source_removed = [
+                    entry
+                    for entry in all_removed
+                    if self._is_trusted_codex_source_owned(entry)
+                ]
+                local_removed_ids = list(removed_ids or [])
+                local_removed_ids.extend(
+                    entry.id
+                    for entry in all_removed
+                    if not self._is_trusted_codex_source_owned(entry)
+                )
+                local_entries = [
+                    entry
+                    for entry in entries_snapshot
+                    if not self._is_trusted_codex_source_owned(entry)
+                ]
+                status_reset_ids = set(self._source_status_reset_ids)
+
+            if local_dirty or local_removed_ids:
+                write_credential_pool(
+                    self.provider,
+                    [entry.to_dict() for entry in local_entries],
+                    removed_ids=local_removed_ids,
+                )
+            for entry in source_dirty:
+                self._persist_source_owned_alias(
+                    entry,
+                    allow_status_reset=entry.id in status_reset_ids,
+                )
+            for entry in source_removed:
+                self._remove_source_owned_alias(entry)
+
+            with self._lock:
+                self._dirty_entry_ids.difference_update(
+                    entry.id for entry in dirty_entries
+                )
+                self._source_status_reset_ids.difference_update(
+                    entry.id for entry in dirty_entries
+                )
+                pending_ids = {id(entry) for entry in pending_removed}
+                self._pending_removed_entries = [
+                    entry
+                    for entry in self._pending_removed_entries
+                    if id(entry) not in pending_ids
+                ]
+                for entry in all_removed:
+                    self._forget_trusted_codex_source_owner(entry)
+
+    def _persist_pending_changes(self) -> None:
         with self._lock:
-            write_credential_pool(
-                self.provider,
-                [entry.to_dict() for entry in self._entries],
-                removed_ids=removed_ids,
+            pending = bool(
+                getattr(self, "_dirty_entry_ids", set())
+                or getattr(self, "_pending_removed_entries", [])
             )
+        if pending:
+            self._persist()
 
     def _is_terminal_auth_failure(
         self,
@@ -798,7 +1064,16 @@ class CredentialPool:
         *,
         persist: bool = True,
         failure_reason: Optional[str] = None,
+        source_validated: bool = False,
     ) -> PooledCredential:
+        if (
+            not source_validated
+            and self._is_trusted_codex_source_owned(entry)
+        ):
+            synced = self._sync_source_owned_codex_entry(entry)
+            if synced is None:
+                return entry
+            entry = synced
         normalized_error = _normalize_error_context(error_context)
         # Permanent OAuth failures (token_invalidated, token_revoked, etc.)
         # transition to STATUS_DEAD instead of STATUS_EXHAUSTED.  Without this,
@@ -830,10 +1105,12 @@ class CredentialPool:
             last_error_reset_at=normalized_error.get("reset_at"),
             extra=updated_extra,
         )
-        self._replace_entry(entry, updated)
+        replaced = self._replace_entry(entry, updated)
+        if replaced is None or replaced != updated:
+            return replaced or entry
         if persist:
             self._persist()
-        return updated
+        return replaced
 
     def _sync_anthropic_entry_from_credentials_file(self, entry: PooledCredential) -> PooledCredential:
         """Sync a claude_code pool entry from ~/.claude/.credentials.json if tokens differ.
@@ -887,93 +1164,611 @@ class CredentialPool:
             logger.debug("Failed to sync from credentials file: %s", exc)
         return entry
 
-    def _sync_codex_entry_from_auth_store(self, entry: PooledCredential) -> PooledCredential:
-        """Sync a Codex device_code pool entry from auth.json if tokens differ.
-
-        When a Codex OAuth access token expires (or the ChatGPT account hits
-        its 5h/weekly quota), the pool entry gets marked ``STATUS_EXHAUSTED``
-        with a ``last_error_reset_at`` that can be many hours in the future.
-        Meanwhile the user may run ``hermes model`` / ``hermes auth`` which
-        performs a fresh device-code login and writes new tokens to
-        ``auth.json`` under ``_auth_store_lock``.  Without this sync the pool
-        entry stays frozen until ``last_error_reset_at`` elapses — even
-        though fresh credentials are sitting on disk — and every request
-        fails with "no available entries (all exhausted or empty)".
-
-        Mirrors the Nous/Anthropic resync paths above.  Only applies to
-        device_code-sourced entries; env/API-key-sourced entries have no
-        auth.json shadow to sync from.
-        """
-        if self.provider != "openai-codex" or entry.source not in ("device_code", "manual:device_code"):
+    def _codex_entry_from_provider_state(
+        self,
+        entry: PooledCredential,
+        state: Optional[Dict[str, Any]],
+    ) -> PooledCredential:
+        """Return ``entry`` updated from its singleton state, without I/O."""
+        if (
+            self.provider != "openai-codex"
+            or entry.source != "device_code"
+            or not isinstance(state, dict)
+        ):
             return entry
-        try:
-            with _auth_store_lock():
-                auth_store = _load_auth_store()
-                state = _load_provider_state(auth_store, "openai-codex")
-            if not isinstance(state, dict):
-                return entry
-            tokens = state.get("tokens")
-            if not isinstance(tokens, dict):
-                return entry
-            store_access = tokens.get("access_token", "")
-            store_refresh = tokens.get("refresh_token", "")
-            # Adopt auth.json tokens when either side differs.  Codex refresh
-            # tokens are single-use too, so a fresh refresh_token from
-            # another process means our entry's pair is consumed/stale.
-            #
-            # Also adopt when the store has a refresh_token but no
-            # access_token — another process may have rotated the pair
-            # and the store entry's access_token was already consumed;
-            # the important signal is the refresh_token difference.
-            entry_access = entry.access_token or ""
-            entry_refresh = entry.refresh_token or ""
-            should_adopt = False
-            if store_access and (
+        tokens = state.get("tokens")
+        if not isinstance(tokens, dict):
+            return entry
+        store_access = tokens.get("access_token", "")
+        store_refresh = tokens.get("refresh_token", "")
+        entry_access = entry.access_token or ""
+        entry_refresh = entry.refresh_token or ""
+        should_adopt = bool(
+            store_access
+            and (
                 store_access != entry_access
                 or (store_refresh and store_refresh != entry_refresh)
-            ):
-                should_adopt = True
-            elif (
-                store_refresh
-                and store_refresh != entry_refresh
-                and not store_access
-            ):
-                # Store has only a refresh_token (no access_token) —
-                # another process rotated the pair.  Adopt the
-                # refresh_token so we don't replay the consumed one.
-                logger.info(
-                    "Pool entry %s: auth.json has newer refresh_token "
-                    "but no access_token; adopting refresh_token to "
-                    "avoid replaying consumed token",
-                    entry.id,
-                )
-                should_adopt = True
+            )
+        )
+        if store_refresh and store_refresh != entry_refresh and not store_access:
+            logger.info(
+                "Pool entry %s: auth.json has newer refresh_token but no "
+                "access_token; adopting refresh_token to avoid replaying "
+                "consumed token",
+                entry.id,
+            )
+            should_adopt = True
+        if not should_adopt:
+            return entry
 
-            if should_adopt:
-                logger.debug(
-                    "Pool entry %s: syncing Codex tokens from auth.json "
-                    "(refreshed by another process)",
-                    entry.id,
+        logger.debug(
+            "Pool entry %s: syncing Codex tokens from auth.json "
+            "(refreshed by another process)",
+            entry.id,
+        )
+        field_updates: Dict[str, Any] = {
+            "access_token": store_access or entry.access_token,
+            "refresh_token": store_refresh or entry.refresh_token,
+            "last_status": None,
+            "last_status_at": None,
+            "last_error_code": None,
+            "last_error_reason": None,
+            "last_error_message": None,
+            "last_error_reset_at": None,
+        }
+        if state.get("last_refresh"):
+            field_updates["last_refresh"] = state["last_refresh"]
+        return replace(entry, **field_updates)
+
+    @staticmethod
+    def _codex_provider_state_has_refresh_chain(
+        state: Optional[Dict[str, Any]],
+    ) -> bool:
+        if not isinstance(state, dict):
+            return False
+        tokens = state.get("tokens")
+        if not isinstance(tokens, dict):
+            return False
+        return bool(
+            str(tokens.get("access_token") or "").strip()
+            and str(tokens.get("refresh_token") or "").strip()
+        )
+
+    @staticmethod
+    def _codex_exact_pool_alias(
+        source_store: Dict[str, Any],
+        entry: PooledCredential,
+    ) -> Tuple[Optional[List[Any]], Optional[int], Optional[Dict[str, Any]]]:
+        pool = source_store.get("credential_pool")
+        persisted = pool.get("openai-codex") if isinstance(pool, dict) else None
+        if not isinstance(persisted, list):
+            return None, None, None
+        for index, item in enumerate(persisted):
+            if (
+                isinstance(item, dict)
+                and item.get("id") == entry.id
+                and item.get("source") == entry.source
+            ):
+                return persisted, index, item
+        return persisted, None, None
+
+    @staticmethod
+    def _codex_pool_alias_has_complete_credentials(
+        payload: Optional[Dict[str, Any]],
+    ) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        if not str(payload.get("access_token") or "").strip():
+            return False
+        if (
+            payload.get("auth_type") == AUTH_TYPE_OAUTH
+            or payload.get("source") in {"device_code", SOURCE_MANUAL_DEVICE_CODE}
+        ):
+            return bool(str(payload.get("refresh_token") or "").strip())
+        return True
+
+    @staticmethod
+    def _codex_tokens_changed(
+        left: PooledCredential,
+        right: PooledCredential,
+    ) -> bool:
+        return (
+            left.access_token != right.access_token
+            or left.refresh_token != right.refresh_token
+        )
+
+    def _codex_alias_is_singleton(
+        self,
+        entry: PooledCredential,
+        state: Optional[Dict[str, Any]],
+        source_path: Path,
+        *,
+        owner_kind: Optional[str] = None,
+    ) -> bool:
+        owner = self._trusted_codex_source_owner(entry)
+        trusted_kind = owner.owner_kind if owner is not None else owner_kind
+        if trusted_kind is not None:
+            return trusted_kind == "singleton"
+        if (
+            entry.source != "device_code"
+            or not self._codex_provider_state_has_refresh_chain(state)
+        ):
+            return False
+        assert isinstance(state, dict)
+        alias = _codex_source_pool_alias(source_path, state)
+        return bool(alias is not None and alias.get("id") == entry.id)
+
+    def _codex_write_path_is_authorized(
+        self,
+        entry: PooledCredential,
+        source_path: Path,
+    ) -> bool:
+        owner = self._trusted_codex_source_owner(entry)
+        if owner is not None:
+            return self._same_store_path(owner.source_path, source_path)
+        try:
+            active_path = auth_mod._auth_file_path()
+        except Exception:
+            return False
+        return (
+            entry.source_store_path is None
+            and self._same_store_path(active_path, source_path)
+        )
+
+    def _drop_source_owned_entry(self, entry: PooledCredential) -> bool:
+        with self._lock:
+            current = next(
+                (item for item in self._entries if item.id == entry.id),
+                None,
+            )
+            if current is None:
+                self._forget_trusted_codex_source_owner(entry)
+                return True
+            if not self._entry_tokens_match(current, entry):
+                return False
+            self._entries = [item for item in self._entries if item.id != entry.id]
+            self._dirty_entry_ids.discard(entry.id)
+            self._source_status_reset_ids.discard(entry.id)
+            if self._current_id == entry.id:
+                self._current_id = None
+            self._forget_trusted_codex_source_owner(current)
+            return True
+
+    def _revoke_missing_codex_source(
+        self,
+        entry: PooledCredential,
+        source_path: Path,
+        *,
+        source_store: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Drop stale memory and remove an incomplete exact owner alias."""
+        store = source_store if source_store is not None else _load_auth_store(source_path)
+        persisted, index, item = self._codex_exact_pool_alias(store, entry)
+        if (
+            persisted is not None
+            and index is not None
+            and not self._codex_pool_alias_has_complete_credentials(item)
+        ):
+            persisted.pop(index)
+            _save_auth_store(store, target_path=source_path)
+        self._drop_source_owned_entry(entry)
+
+    def _revoke_missing_codex_device_code_source(
+        self,
+        entry: PooledCredential,
+        source_path: Path,
+    ) -> None:
+        """Compatibility wrapper for the pre-provenance singleton path."""
+        self._revoke_missing_codex_source(entry, source_path)
+
+    def _sync_source_owned_codex_entry(
+        self,
+        entry: PooledCredential,
+    ) -> Optional[PooledCredential]:
+        """Re-read one borrowed row by stable id, or revoke it if owner vanished."""
+        owner = self._trusted_codex_source_owner(entry)
+        if self.provider != "openai-codex" or owner is None:
+            return entry
+        try:
+            with auth_mod._provider_state_transaction(
+                "openai-codex",
+                expected_source_path=owner.source_path,
+            ) as (_active_store, state, source_path):
+                if source_path is None:
+                    self._drop_source_owned_entry(entry)
+                    return None
+                source_store = _load_auth_store(source_path)
+                _persisted, _index, item = self._codex_exact_pool_alias(
+                    source_store,
+                    entry,
                 )
-                field_updates: Dict[str, Any] = {
-                    "access_token": store_access or entry.access_token,
-                    "refresh_token": store_refresh or entry.refresh_token,
-                    "last_status": None,
-                    "last_status_at": None,
-                    "last_error_code": None,
-                    "last_error_reason": None,
-                    "last_error_message": None,
-                    "last_error_reset_at": None,
-                }
-                if state.get("last_refresh"):
-                    field_updates["last_refresh"] = state["last_refresh"]
-                updated = replace(entry, **field_updates)
-                self._replace_entry(entry, updated)
-                self._persist()
-                return updated
+                if not self._codex_pool_alias_has_complete_credentials(item):
+                    self._revoke_missing_codex_source(
+                        entry,
+                        source_path,
+                        source_store=source_store,
+                    )
+                    return None
+                assert isinstance(item, dict)
+                stored = replace(
+                    PooledCredential.from_dict("openai-codex", item),
+                    source_store_path=source_path,
+                )
+                if self._codex_alias_is_singleton(
+                    stored,
+                    state,
+                    source_path,
+                    owner_kind=owner.owner_kind,
+                ):
+                    if not self._codex_provider_state_has_refresh_chain(state):
+                        self._revoke_missing_codex_source(
+                            entry,
+                            source_path,
+                            source_store=source_store,
+                        )
+                        return None
+                    synced = self._codex_entry_from_provider_state(stored, state)
+                    if self._codex_tokens_changed(synced, stored):
+                        self._persist_codex_device_code_refresh(synced, source_path)
+                    stored = synced
+                if stored != entry:
+                    replaced = self._replace_entry(entry, stored, mark_dirty=False)
+                    if replaced is None:
+                        return None
+                    if not self._entry_tokens_match(replaced, stored):
+                        return None
+                    return replaced
+                return entry
+        except Exception as exc:
+            logger.debug("Failed to validate borrowed Codex entry: %s", exc)
+            return None
+
+    def _persist_source_owned_alias(
+        self,
+        entry: PooledCredential,
+        *,
+        allow_status_reset: bool = False,
+    ) -> None:
+        """Route one changed borrowed Codex row to its exact owning alias."""
+        owner = self._trusted_codex_source_owner(entry)
+        if self.provider != "openai-codex" or owner is None:
+            return
+
+        with auth_mod._provider_state_transaction(
+            "openai-codex",
+            expected_source_path=owner.source_path,
+        ) as (_active_store, state, source_path):
+            if source_path is None:
+                self._drop_source_owned_entry(entry)
+                return
+            source_store = _load_auth_store(source_path)
+            persisted, index, item = self._codex_exact_pool_alias(source_store, entry)
+            if not self._codex_pool_alias_has_complete_credentials(item):
+                self._revoke_missing_codex_source(
+                    entry,
+                    source_path,
+                    source_store=source_store,
+                )
+                return
+            assert isinstance(item, dict)
+            stored = replace(
+                PooledCredential.from_dict("openai-codex", item),
+                source_store_path=source_path,
+            )
+            if self._codex_alias_is_singleton(
+                stored,
+                state,
+                source_path,
+                owner_kind=owner.owner_kind,
+            ):
+                if not self._codex_provider_state_has_refresh_chain(state):
+                    self._revoke_missing_codex_source(
+                        entry,
+                        source_path,
+                        source_store=source_store,
+                    )
+                    return
+                synced = self._codex_entry_from_provider_state(stored, state)
+                if self._codex_tokens_changed(synced, stored):
+                    self._persist_codex_device_code_refresh(
+                        synced,
+                        source_path,
+                        provenance_entry=entry,
+                    )
+                stored = synced
+            if self._codex_tokens_changed(stored, entry):
+                self._replace_entry(entry, stored, mark_dirty=False)
+                return
+
+            assert persisted is not None and index is not None and item is not None
+            serialized = entry.to_dict()
+            updated = dict(item)
+            updated.update(serialized)
+            if not allow_status_reset:
+                updated = auth_mod._merge_disk_cooldown_state(
+                    updated,
+                    item,
+                    "openai-codex",
+                )
+            if updated != item:
+                persisted[index] = updated
+                _save_auth_store(source_store, target_path=source_path)
+            final_entry = replace(
+                PooledCredential.from_dict("openai-codex", updated),
+                source_store_path=source_path,
+            )
+            if final_entry != entry:
+                self._replace_entry(entry, final_entry, mark_dirty=False)
+
+    def _remove_source_owned_alias(self, entry: PooledCredential) -> None:
+        owner = self._trusted_codex_source_owner(entry)
+        if self.provider != "openai-codex" or owner is None:
+            return
+        with auth_mod._provider_state_transaction(
+            "openai-codex",
+            expected_source_path=owner.source_path,
+        ) as (_active_store, state, source_path):
+            if source_path is None:
+                return
+            source_store = _load_auth_store(source_path)
+            persisted, index, item = self._codex_exact_pool_alias(source_store, entry)
+            if persisted is None or index is None or not isinstance(item, dict):
+                return
+            stored = replace(
+                PooledCredential.from_dict("openai-codex", item),
+                source_store_path=source_path,
+            )
+            if self._codex_alias_is_singleton(
+                stored,
+                state,
+                source_path,
+                owner_kind=owner.owner_kind,
+            ):
+                refresh_token = str(item.get("refresh_token") or "").strip()
+                persisted[:] = [
+                    candidate
+                    for candidate in persisted
+                    if not (
+                        isinstance(candidate, dict)
+                        and candidate.get("source") == "device_code"
+                        and (
+                            candidate.get("id") == entry.id
+                            or (
+                                refresh_token
+                                and str(
+                                    candidate.get("refresh_token") or ""
+                                ).strip()
+                                == refresh_token
+                            )
+                        )
+                    )
+                ]
+                providers = source_store.get("providers")
+                persisted_state = (
+                    providers.get("openai-codex")
+                    if isinstance(providers, dict)
+                    else None
+                )
+                if isinstance(persisted_state, dict):
+                    tokens = persisted_state.get("tokens")
+                    if isinstance(tokens, dict):
+                        tokens.pop("access_token", None)
+                        tokens.pop("refresh_token", None)
+                        persisted_state["tokens"] = tokens
+            else:
+                persisted.pop(index)
+            _save_auth_store(source_store, target_path=source_path)
+
+    def _persist_codex_device_code_refresh(
+        self,
+        entry: PooledCredential,
+        source_path: Path,
+        *,
+        provenance_entry: Optional[PooledCredential] = None,
+    ) -> None:
+        """Persist one singleton-owned Codex chain to its exact source store.
+
+        The caller holds the active-profile -> source-store transaction. Only
+        the matching ``device_code`` pool alias and singleton are updated;
+        independent manual accounts and unrelated store data remain untouched.
+        """
+        if not self._codex_write_path_is_authorized(
+            provenance_entry or entry,
+            source_path,
+        ):
+            return
+        auth_store = _load_auth_store(source_path)
+        changed = False
+
+        providers = auth_store.get("providers")
+        state = providers.get("openai-codex") if isinstance(providers, dict) else None
+        if isinstance(state, dict):
+            tokens = state.get("tokens")
+            if isinstance(tokens, dict):
+                next_tokens = dict(tokens)
+                next_tokens["access_token"] = entry.access_token
+                if entry.refresh_token:
+                    next_tokens["refresh_token"] = entry.refresh_token
+                if next_tokens != tokens:
+                    state["tokens"] = next_tokens
+                    changed = True
+                if entry.last_refresh and state.get("last_refresh") != entry.last_refresh:
+                    state["last_refresh"] = entry.last_refresh
+                    changed = True
+
+        pool = auth_store.get("credential_pool")
+        entries = pool.get("openai-codex") if isinstance(pool, dict) else None
+        if isinstance(entries, list):
+            serialized = entry.to_dict()
+            for persisted in entries:
+                if not isinstance(persisted, dict):
+                    continue
+                if (
+                    persisted.get("id") != entry.id
+                    or persisted.get("source") != "device_code"
+                ):
+                    continue
+                updated_persisted = dict(persisted)
+                updated_persisted.update(serialized)
+                if updated_persisted != persisted:
+                    persisted.clear()
+                    persisted.update(updated_persisted)
+                    changed = True
+                break
+
+        if changed:
+            _save_auth_store(auth_store, target_path=source_path)
+        with self._lock:
+            self._dirty_entry_ids.discard(entry.id)
+            self._source_status_reset_ids.discard(entry.id)
+
+    def _persist_codex_exact_alias_refresh(
+        self,
+        entry: PooledCredential,
+        source_path: Path,
+    ) -> bool:
+        """Persist a non-singleton Codex refresh to one exact owning row."""
+        if not self._codex_write_path_is_authorized(entry, source_path):
+            return False
+        auth_store = _load_auth_store(source_path)
+        persisted, index, item = self._codex_exact_pool_alias(auth_store, entry)
+        if not self._codex_pool_alias_has_complete_credentials(item):
+            self._revoke_missing_codex_source(
+                entry,
+                source_path,
+                source_store=auth_store,
+            )
+            return False
+        assert persisted is not None and index is not None and item is not None
+        updated = dict(item)
+        updated.update(entry.to_dict())
+        if updated != item:
+            persisted[index] = updated
+            _save_auth_store(auth_store, target_path=source_path)
+        with self._lock:
+            self._dirty_entry_ids.discard(entry.id)
+            self._source_status_reset_ids.discard(entry.id)
+        return True
+
+    def _quarantine_codex_exact_alias_refresh(
+        self,
+        entry: PooledCredential,
+        source_path: Path,
+    ) -> None:
+        """Remove one terminal non-singleton chain without touching singleton."""
+        if not self._codex_write_path_is_authorized(entry, source_path):
+            return
+        auth_store = _load_auth_store(source_path)
+        persisted, index, _item = self._codex_exact_pool_alias(auth_store, entry)
+        if persisted is not None and index is not None:
+            persisted.pop(index)
+            _save_auth_store(auth_store, target_path=source_path)
+
+    def _quarantine_codex_device_code_refresh(
+        self,
+        entry: PooledCredential,
+        source_path: Path,
+        exc: Exception,
+    ) -> Set[str]:
+        """Clear every device alias on one terminal singleton chain."""
+        if not self._codex_write_path_is_authorized(entry, source_path):
+            return set()
+        auth_store = _load_auth_store(source_path)
+        removed_ids: Set[str] = {entry.id}
+        providers = auth_store.get("providers")
+        state = providers.get("openai-codex") if isinstance(providers, dict) else None
+        if isinstance(state, dict):
+            tokens = state.get("tokens")
+            if isinstance(tokens, dict):
+                store_refresh = str(tokens.get("refresh_token") or "").strip()
+                entry_refresh = str(entry.refresh_token or "").strip()
+                if not store_refresh or store_refresh == entry_refresh:
+                    tokens.pop("access_token", None)
+                    tokens.pop("refresh_token", None)
+                    state["tokens"] = tokens
+                    state["last_auth_error"] = {
+                        "provider": "openai-codex",
+                        "code": getattr(exc, "code", "unknown"),
+                        "message": str(exc),
+                        "reason": "credential_pool_refresh_failure",
+                        "relogin_required": True,
+                        "at": datetime.now(timezone.utc).isoformat(),
+                    }
+
+        pool = auth_store.get("credential_pool")
+        if isinstance(pool, dict) and isinstance(
+            pool.get("openai-codex"), list
+        ):
+            entries = pool["openai-codex"]
+            entry_refresh = str(entry.refresh_token or "").strip()
+            removed_ids.update(
+                str(persisted.get("id"))
+                for persisted in entries
+                if (
+                    isinstance(persisted, dict)
+                    and persisted.get("source") == "device_code"
+                    and (
+                        persisted.get("id") == entry.id
+                        or (
+                            entry_refresh
+                            and str(persisted.get("refresh_token") or "").strip()
+                            == entry_refresh
+                        )
+                    )
+                    and persisted.get("id")
+                )
+            )
+            pool["openai-codex"] = [
+                persisted
+                for persisted in entries
+                if not (
+                    isinstance(persisted, dict)
+                    and persisted.get("source") == "device_code"
+                    and (
+                        persisted.get("id") == entry.id
+                        or (
+                            entry_refresh
+                            and str(persisted.get("refresh_token") or "").strip()
+                            == entry_refresh
+                        )
+                    )
+                )
+            ]
+        _save_auth_store(auth_store, target_path=source_path)
+        return removed_ids
+
+    def _sync_codex_entry_from_auth_store(
+        self, entry: PooledCredential
+    ) -> PooledCredential:
+        """Sync a singleton-seeded Codex entry from its owning auth store."""
+        if self.provider != "openai-codex" or entry.source != "device_code":
+            return entry
+        owner = self._trusted_codex_source_owner(entry)
+        try:
+            with auth_mod._provider_state_transaction(
+                "openai-codex",
+                expected_source_path=(
+                    owner.source_path
+                    if owner is not None
+                    else auth_mod._auth_file_path()
+                ),
+            ) as (
+                _auth_store,
+                state,
+                source_path,
+            ):
+                source_path = source_path or auth_mod._auth_file_path()
+                updated = self._codex_entry_from_provider_state(entry, state)
+                if updated is entry:
+                    return entry
+                replaced = self._replace_entry(entry, updated)
+                if replaced is None or not self._entry_tokens_match(replaced, updated):
+                    return entry
+                self._persist_codex_device_code_refresh(replaced, source_path)
+                return replaced
         except Exception as exc:
             logger.debug("Failed to sync Codex entry from auth.json: %s", exc)
-        return entry
+            return entry
 
     def _sync_xai_oauth_entry_from_auth_store(self, entry: PooledCredential) -> PooledCredential:
         """Sync an xAI OAuth pool entry from auth.json if tokens differ.
@@ -1219,11 +2014,11 @@ class CredentialPool:
                 else:
                     return
 
-                global_root = _global_auth_file_path()
+                global_root = auth_mod._global_auth_file_path()
                 is_from_root = bool(
                     source_path is not None
                     and global_root is not None
-                    and _same_path(source_path, global_root)
+                    and auth_mod._same_path(source_path, global_root)
                 )
 
                 if self.provider == "nous":
@@ -1302,22 +2097,107 @@ class CredentialPool:
         # resolve_codex_runtime_credentials()).  When a waiter finally acquires
         # the lock, the in-lock re-sync below picks up the rotated token the
         # winner persisted and skips the POST.
-        if self.provider in ("openai-codex", "xai-oauth"):
-            sync_entry = (
-                self._sync_codex_entry_from_auth_store
-                if self.provider == "openai-codex"
-                else self._sync_xai_oauth_entry_from_pool_store
-            )
+        codex_owner = self._trusted_codex_source_owner(entry)
+        if self.provider == "openai-codex" and codex_owner is not None:
+            with auth_mod._provider_state_transaction(
+                "openai-codex",
+                timeout_seconds=self._single_use_refresh_lock_timeout(),
+                expected_source_path=codex_owner.source_path,
+            ) as (_auth_store, state, source_path):
+                if source_path is None:
+                    self._drop_source_owned_entry(entry)
+                    return None
+                source_store = _load_auth_store(source_path)
+                _persisted, _index, item = self._codex_exact_pool_alias(
+                    source_store,
+                    entry,
+                )
+                if not self._codex_pool_alias_has_complete_credentials(item):
+                    self._revoke_missing_codex_source(
+                        entry,
+                        source_path,
+                        source_store=source_store,
+                    )
+                    return None
+                assert isinstance(item, dict)
+                stored = replace(
+                    PooledCredential.from_dict("openai-codex", item),
+                    source_store_path=source_path,
+                )
+                singleton_owned = self._codex_alias_is_singleton(
+                    stored,
+                    state,
+                    source_path,
+                    owner_kind=codex_owner.owner_kind,
+                )
+                if singleton_owned:
+                    if not self._codex_provider_state_has_refresh_chain(state):
+                        self._revoke_missing_codex_source(
+                            entry,
+                            source_path,
+                            source_store=source_store,
+                        )
+                        return None
+                    stored = self._codex_entry_from_provider_state(stored, state)
+                if self._codex_tokens_changed(stored, entry):
+                    # A waiter that observed the winner's rotated exact row
+                    # adopts it even for force=True; replay would consume a
+                    # single-use refresh token twice.
+                    replaced = self._replace_entry(entry, stored, mark_dirty=False)
+                    if replaced is None or not self._entry_tokens_match(replaced, stored):
+                        return None
+                    if singleton_owned:
+                        self._persist_codex_device_code_refresh(replaced, source_path)
+                    return replaced
+                replaced = self._replace_entry(entry, stored, mark_dirty=False)
+                if replaced is None or not self._entry_tokens_match(replaced, stored):
+                    return None
+                return self._refresh_entry_impl(
+                    replaced,
+                    force=force,
+                    codex_source_path=source_path,
+                    codex_singleton_owned=singleton_owned,
+                )
+        if self.provider == "openai-codex" and entry.source == "device_code":
+            with auth_mod._provider_state_transaction(
+                "openai-codex",
+                timeout_seconds=self._single_use_refresh_lock_timeout(),
+                expected_source_path=auth_mod._auth_file_path(),
+            ) as (_auth_store, state, source_path):
+                source_path = source_path or auth_mod._auth_file_path()
+                if not self._codex_provider_state_has_refresh_chain(state):
+                    self._revoke_missing_codex_device_code_source(
+                        entry,
+                        source_path,
+                    )
+                    return None
+                synced = self._codex_entry_from_provider_state(entry, state)
+                if synced is not entry:
+                    # A waiter that observed the winner's rotated chain adopts
+                    # it even when its caller requested force=True. Replaying
+                    # the consumed refresh token would invalidate the chain.
+                    self._replace_entry(entry, synced)
+                    self._persist_codex_device_code_refresh(synced, source_path)
+                    return synced
+                return self._refresh_entry_impl(
+                    entry,
+                    force=force,
+                    codex_source_path=source_path,
+                    codex_singleton_owned=True,
+                )
+        if self.provider == "openai-codex":
+            # Manual Codex accounts are profile-owned and independent of the
+            # singleton, but their own single-use refresh still needs the
+            # active profile's pool-store lock.
             with _auth_store_lock(
                 timeout_seconds=self._single_use_refresh_lock_timeout()
             ):
-                synced = sync_entry(entry)
-                if self.provider == "openai-codex":
-                    if synced is not entry:
-                        entry = synced
-                        if not force and not self._entry_needs_refresh(entry):
-                            return entry
-                    return self._refresh_entry_impl(entry, force=force)
+                return self._refresh_entry_impl(entry, force=force)
+        if self.provider == "xai-oauth":
+            with _auth_store_lock(
+                timeout_seconds=self._single_use_refresh_lock_timeout()
+            ):
+                synced = self._sync_xai_oauth_entry_from_pool_store(entry)
                 if (
                     synced.access_token != entry.access_token
                     or synced.refresh_token != entry.refresh_token
@@ -1346,7 +2226,12 @@ class CredentialPool:
         )
 
     def _refresh_entry_impl(
-        self, entry: PooledCredential, *, force: bool
+        self,
+        entry: PooledCredential,
+        *,
+        force: bool,
+        codex_source_path: Optional[Path] = None,
+        codex_singleton_owned: bool = False,
     ) -> Optional[PooledCredential]:
         try:
             if self.provider == "anthropic":
@@ -1380,9 +2265,10 @@ class CredentialPool:
                 # refresh_token — single-use tokens consumed by another Hermes
                 # process sharing the same auth.json singleton would otherwise
                 # trigger ``refresh_token_reused`` on the next POST.
-                synced = self._sync_codex_entry_from_auth_store(entry)
-                if synced is not entry:
-                    entry = synced
+                if codex_source_path is None:
+                    synced = self._sync_codex_entry_from_auth_store(entry)
+                    if synced is not entry:
+                        entry = synced
                 refreshed = auth_mod.refresh_codex_oauth_pure(
                     entry.access_token,
                     entry.refresh_token,
@@ -1546,7 +2432,36 @@ class CredentialPool:
             # and the HTTP call.  Re-check auth.json and adopt the fresh tokens
             # if they have rotated since.
             if self.provider == "openai-codex":
-                synced = self._sync_codex_entry_from_auth_store(entry)
+                if codex_source_path is not None:
+                    source_store = _load_auth_store(codex_source_path)
+                    if codex_singleton_owned:
+                        providers = source_store.get("providers")
+                        state = (
+                            providers.get("openai-codex")
+                            if isinstance(providers, dict)
+                            else None
+                        )
+                        synced = self._codex_entry_from_provider_state(entry, state)
+                    else:
+                        _persisted, _index, item = self._codex_exact_pool_alias(
+                            source_store,
+                            entry,
+                        )
+                        if self._codex_pool_alias_has_complete_credentials(item):
+                            assert isinstance(item, dict)
+                            synced = replace(
+                                PooledCredential.from_dict("openai-codex", item),
+                                source_store_path=codex_source_path,
+                            )
+                        else:
+                            self._revoke_missing_codex_source(
+                                entry,
+                                codex_source_path,
+                                source_store=source_store,
+                            )
+                            return None
+                else:
+                    synced = self._sync_codex_entry_from_auth_store(entry)
                 if synced.refresh_token != entry.refresh_token:
                     logger.debug(
                         "Codex OAuth refresh failed but auth.json has newer tokens — adopting"
@@ -1561,7 +2476,17 @@ class CredentialPool:
                         last_error_reset_at=None,
                     )
                     self._replace_entry(synced, updated)
-                    self._persist()
+                    if codex_source_path is not None:
+                        if codex_singleton_owned:
+                            self._persist_codex_device_code_refresh(
+                                updated, codex_source_path
+                            )
+                        else:
+                            self._persist_codex_exact_alias_refresh(
+                                updated, codex_source_path
+                            )
+                    else:
+                        self._persist()
                     return updated
                 # Terminal error: auth.json has no newer tokens — the stored
                 # refresh_token is dead.  Clear it from auth.json so the next
@@ -1572,29 +2497,64 @@ class CredentialPool:
                     logger.debug(
                         "Codex OAuth refresh token is terminally invalid; clearing local token state"
                     )
+                    removed_ids = {entry.id}
                     try:
-                        with _auth_store_lock():
-                            auth_store = _load_auth_store()
-                            state = _load_provider_state(auth_store, "openai-codex") or {}
-                            if isinstance(state, dict):
-                                tokens = state.get("tokens") or {}
-                                if isinstance(tokens, dict):
-                                    store_refresh = str(tokens.get("refresh_token") or "").strip()
-                                    entry_refresh = str(entry.refresh_token or "").strip()
-                                    if not store_refresh or store_refresh == entry_refresh:
-                                        tokens.pop("access_token", None)
-                                        tokens.pop("refresh_token", None)
-                                        state["tokens"] = tokens
-                                        state["last_auth_error"] = {
-                                            "provider": "openai-codex",
-                                            "code": getattr(exc, "code", "unknown"),
-                                            "message": str(exc),
-                                            "reason": "credential_pool_refresh_failure",
-                                            "relogin_required": True,
-                                            "at": datetime.now(timezone.utc).isoformat(),
-                                        }
-                                        _save_provider_state(auth_store, "openai-codex", state)
-                                        _save_auth_store(auth_store)
+                        if codex_source_path is not None:
+                            if codex_singleton_owned:
+                                removed_ids = (
+                                    self._quarantine_codex_device_code_refresh(
+                                        entry, codex_source_path, exc
+                                    )
+                                )
+                            else:
+                                self._quarantine_codex_exact_alias_refresh(
+                                    entry, codex_source_path
+                                )
+                                removed_ids = {entry.id}
+                        else:
+                            removed_ids = {entry.id}
+                            with _auth_store_lock():
+                                auth_store = _load_auth_store()
+                                state = (
+                                    _load_provider_state(auth_store, "openai-codex")
+                                    or {}
+                                )
+                                if isinstance(state, dict):
+                                    tokens = state.get("tokens") or {}
+                                    if isinstance(tokens, dict):
+                                        store_refresh = str(
+                                            tokens.get("refresh_token") or ""
+                                        ).strip()
+                                        entry_refresh = str(
+                                            entry.refresh_token or ""
+                                        ).strip()
+                                        if (
+                                            not store_refresh
+                                            or store_refresh == entry_refresh
+                                        ):
+                                            tokens.pop("access_token", None)
+                                            tokens.pop("refresh_token", None)
+                                            state["tokens"] = tokens
+                                            state["last_auth_error"] = {
+                                                "provider": "openai-codex",
+                                                "code": getattr(
+                                                    exc, "code", "unknown"
+                                                ),
+                                                "message": str(exc),
+                                                "reason": (
+                                                    "credential_pool_refresh_failure"
+                                                ),
+                                                "relogin_required": True,
+                                                "at": datetime.now(
+                                                    timezone.utc
+                                                ).isoformat(),
+                                            }
+                                            _save_provider_state(
+                                                auth_store,
+                                                "openai-codex",
+                                                state,
+                                            )
+                                            _save_auth_store(auth_store)
                     except Exception as clear_exc:
                         logger.debug(
                             "Failed to clear terminal Codex OAuth state: %s", clear_exc
@@ -1604,17 +2564,15 @@ class CredentialPool:
                     # pool lock), so take it here. self._lock is an RLock,
                     # so the still-locked callers re-enter safely.
                     with self._lock:
-                        removed_ids = [
-                            item.id for item in self._entries
-                            if item.source == "device_code"
-                        ]
                         self._entries = [
-                            item for item in self._entries
-                            if item.source != "device_code"
+                            item for item in self._entries if item.id not in removed_ids
                         ]
-                        if self._current_id == entry.id:
+                        self._dirty_entry_ids.difference_update(removed_ids)
+                        self._source_status_reset_ids.difference_update(removed_ids)
+                        if self._current_id in removed_ids:
                             self._current_id = None
-                        self._persist(removed_ids=removed_ids)
+                    if codex_source_path is None:
+                        self._persist(removed_ids=list(removed_ids))
                     return None
             # For nous: another process may have consumed the refresh token
             # between our proactive sync and the HTTP call.  Re-sync from
@@ -1685,7 +2643,18 @@ class CredentialPool:
                             self._current_id = None
                         self._persist(removed_ids=removed_ids)
                     return None
-            self._mark_exhausted(entry, None)
+            if self.provider == "openai-codex" and codex_source_path is not None:
+                exhausted = self._mark_exhausted(entry, None, persist=False)
+                if codex_singleton_owned:
+                    self._persist_codex_device_code_refresh(
+                        exhausted, codex_source_path
+                    )
+                else:
+                    self._persist_codex_exact_alias_refresh(
+                        exhausted, codex_source_path
+                    )
+            else:
+                self._mark_exhausted(entry, None)
             return None
 
         updated = replace(
@@ -1698,11 +2667,17 @@ class CredentialPool:
             last_error_reset_at=None,
         )
         self._replace_entry(entry, updated)
-        self._persist()
-        # Sync refreshed tokens back to auth.json providers so that
-        # _seed_from_singletons() on the next load_pool() sees fresh state
-        # instead of re-seeding stale/consumed tokens.
-        self._sync_device_code_entry_to_auth_store(updated)
+        if self.provider == "openai-codex" and codex_source_path is not None:
+            if codex_singleton_owned:
+                self._persist_codex_device_code_refresh(updated, codex_source_path)
+            else:
+                self._persist_codex_exact_alias_refresh(updated, codex_source_path)
+        else:
+            self._persist()
+            # Sync refreshed tokens back to auth.json providers so that
+            # _seed_from_singletons() on the next load_pool() sees fresh state
+            # instead of re-seeding stale/consumed tokens.
+            self._sync_device_code_entry_to_auth_store(updated)
         return updated
 
     def _codex_quota_restored_upstream(self, entry: PooledCredential) -> bool:
@@ -1767,7 +2742,9 @@ class CredentialPool:
         return False
 
     def select(self) -> Optional[PooledCredential]:
-        entry, pending_refresh = self._select_under_lock()
+        failed_source_ids = self._validate_source_owned_codex_entries()
+        entry, pending_refresh = self._select_under_lock(failed_source_ids)
+        self._persist_pending_changes()
         if pending_refresh:
             self._refresh_pending_entries(pending_refresh)
         if entry is not None:
@@ -1776,15 +2753,22 @@ class CredentialPool:
         # If no entry was available but we just refreshed some, re-select
         # now that the refreshed entries are back in the pool.
         if pending_refresh:
-            entry, _ = self._select_under_lock()
+            failed_source_ids = self._validate_source_owned_codex_entries()
+            entry, _ = self._select_under_lock(failed_source_ids)
+            self._persist_pending_changes()
             if entry is not None:
                 self._unmatched_rotation_streak = 0
         return entry
 
-    def _select_under_lock(self) -> Tuple[Optional[PooledCredential], List[tuple]]:
+    def _select_under_lock(
+        self,
+        excluded_source_ids: Optional[Set[str]] = None,
+    ) -> Tuple[Optional[PooledCredential], List[tuple]]:
         """Run selection under the lock, returning entry + pending refreshes."""
         with self._lock:
-            return self._select_unlocked()
+            return self._select_unlocked(
+                excluded_source_ids=excluded_source_ids,
+            )
 
     def _refresh_pending_entries(self, pending: List[tuple]) -> None:
         """Refresh deferred single-use-token entries outside the lock.
@@ -1803,7 +2787,11 @@ class CredentialPool:
             self._refresh_entry(entry, force=False)
 
     def _available_entries(
-        self, *, clear_expired: bool = False, refresh: bool = False,
+        self,
+        *,
+        clear_expired: bool = False,
+        refresh: bool = False,
+        excluded_source_ids: Optional[Set[str]] = None,
     ) -> Tuple[List[PooledCredential], List[tuple]]:
         """Return (available, pending_refresh) for entries not in cooldown.
 
@@ -1831,7 +2819,9 @@ class CredentialPool:
         sole_credential = sum(
             1 for e in self._entries if e.last_status != STATUS_DEAD
         ) <= 1
-        for entry in self._entries:
+        for entry in list(self._entries):
+            if excluded_source_ids and entry.id in excluded_source_ids:
+                continue
             # Borrowed credentials persist as metadata-only references and are
             # hydrated from their live source on load.  A stale duplicate row
             # can remain unhydrated; never lease or select it as an empty key.
@@ -1864,6 +2854,7 @@ class CredentialPool:
             # future for ChatGPT weekly windows).
             if (self.provider == "openai-codex"
                     and entry.source == "device_code"
+                    and entry.source_store_path is None
                     and entry.last_status in {STATUS_EXHAUSTED, STATUS_DEAD}):
                 synced = self._sync_codex_entry_from_auth_store(entry)
                 if synced is not entry:
@@ -1956,9 +2947,14 @@ class CredentialPool:
             available.append(entry)
         if entries_to_prune:
             pruned_ids = set(entries_to_prune)
+            pruned_entries = [
+                entry for entry in self._entries if entry.id in pruned_ids
+            ]
             self._entries = [e for e in self._entries if e.id not in pruned_ids]
-        if cleared_any:
-            self._persist(removed_ids=entries_to_prune)
+        else:
+            pruned_entries = []
+        if pruned_entries:
+            self._pending_removed_entries.extend(pruned_entries)
         return available, pending_refresh
 
     def _log_no_available_entries(self) -> None:
@@ -1975,13 +2971,22 @@ class CredentialPool:
         self._last_no_entries_log_at = now
         logger.info("credential pool: no available entries (all exhausted or empty)")
 
-    def _select_unlocked(self, *, refresh: bool = True) -> Tuple[Optional[PooledCredential], List[tuple]]:
+    def _select_unlocked(
+        self,
+        *,
+        refresh: bool = True,
+        excluded_source_ids: Optional[Set[str]] = None,
+    ) -> Tuple[Optional[PooledCredential], List[tuple]]:
         """Select the best available credential entry.
 
         Returns ``(entry, pending_refresh)`` where *pending_refresh* contains
         single-use-token entries that must be refreshed outside the lock.
         """
-        available, pending_refresh = self._available_entries(clear_expired=True, refresh=refresh)
+        available, pending_refresh = self._available_entries(
+            clear_expired=True,
+            refresh=refresh,
+            excluded_source_ids=excluded_source_ids,
+        )
         if not available:
             self._current_id = None
             self._log_no_available_entries()
@@ -2007,10 +3012,35 @@ class CredentialPool:
 
         if self._strategy == STRATEGY_ROUND_ROBIN and len(available) > 1:
             entry = available[0]
+            previous_by_id = {candidate.id: candidate for candidate in self._entries}
+            previous_owners = {
+                candidate.id: self._trusted_codex_source_owner(candidate)
+                for candidate in self._entries
+            }
             rotated = [candidate for candidate in self._entries if candidate.id != entry.id]
             rotated.append(replace(entry, priority=len(self._entries) - 1))
             self._entries = [replace(candidate, priority=idx) for idx, candidate in enumerate(rotated)]
-            self._persist()
+            for previous in previous_by_id.values():
+                self._trusted_codex_source_owners.pop(id(previous), None)
+            for candidate in self._entries:
+                owner = previous_owners.get(candidate.id)
+                previous = previous_by_id.get(candidate.id)
+                if (
+                    owner is not None
+                    and previous is not None
+                    and self._entry_tokens_match(candidate, previous)
+                    and candidate.source_store_path is not None
+                    and self._same_store_path(
+                        candidate.source_store_path,
+                        owner.source_path,
+                    )
+                ):
+                    self._trusted_codex_source_owners[id(candidate)] = owner
+            self._dirty_entry_ids.update(
+                candidate.id
+                for candidate in self._entries
+                if previous_by_id.get(candidate.id) != candidate
+            )
             self._current_id = entry.id
             return self._current_unlocked() or entry, pending_refresh
 
@@ -2021,12 +3051,23 @@ class CredentialPool:
     def peek(self) -> Optional[PooledCredential]:
         # Single lock acquisition for the whole read; call the unlocked
         # helpers so we don't re-enter the non-reentrant ``self._lock``.
+        failed_source_ids = self._validate_source_owned_codex_entries()
         with self._lock:
+            available, _pending = self._available_entries(
+                excluded_source_ids=failed_source_ids,
+            )
             current = self._current_unlocked()
             if current is not None:
-                return current
-            available, _pending = self._available_entries()
-            return available[0] if available else None
+                for entry in available:
+                    if entry.id == current.id:
+                        result = entry
+                        break
+                else:
+                    result = available[0] if available else None
+            else:
+                result = available[0] if available else None
+        self._persist_pending_changes()
+        return result
 
     def mark_exhausted_and_rotate(
         self,
@@ -2037,10 +3078,33 @@ class CredentialPool:
         credential_id: Optional[str] = None,
         failure_reason: Optional[str] = None,
     ) -> Optional[PooledCredential]:
+        failed_source_ids = self._validate_source_owned_codex_entries()
+        try:
+            return self._mark_exhausted_and_rotate_locked(
+                status_code=status_code,
+                error_context=error_context,
+                api_key_hint=api_key_hint,
+                credential_id=credential_id,
+                failure_reason=failure_reason,
+                failed_source_ids=failed_source_ids,
+            )
+        finally:
+            self._persist_pending_changes()
+
+    def _mark_exhausted_and_rotate_locked(
+        self,
+        *,
+        status_code: Optional[int],
+        error_context: Optional[Dict[str, Any]],
+        api_key_hint: Optional[str],
+        credential_id: Optional[str],
+        failure_reason: Optional[str],
+        failed_source_ids: Set[str],
+    ) -> Optional[PooledCredential]:
         with self._lock:
             entry = None
             identity_supplied = bool(credential_id or api_key_hint)
-            if credential_id:
+            if credential_id and credential_id not in failed_source_ids:
                 entry = next(
                     (e for e in self._entries if e.id == credential_id),
                     None,
@@ -2051,7 +3115,12 @@ class CredentialPool:
                 # (another process already rotated), current() is None and
                 # _select_unlocked() would return the NEXT key — the wrong one.
                 entry = next(
-                    (e for e in self._entries if e.runtime_api_key == api_key_hint),
+                    (
+                        e
+                        for e in self._entries
+                        if e.id not in failed_source_ids
+                        and e.runtime_api_key == api_key_hint
+                    ),
                     None,
                 )
             if entry is None and identity_supplied:
@@ -2075,7 +3144,9 @@ class CredentialPool:
                 # guessing and surface the error (no cooldown is written for
                 # anybody — healthy keys stay available for the next turn).
                 self._unmatched_rotation_streak += 1
-                available_count, _ = self._available_entries()
+                available_count, _ = self._available_entries(
+                    excluded_source_ids=failed_source_ids,
+                )
                 available_count = len(available_count)
                 if self._unmatched_rotation_streak > max(available_count, 1):
                     logger.warning(
@@ -2095,9 +3166,21 @@ class CredentialPool:
                     self.provider,
                 )
                 self._current_id = None
-                next_entry, _pending = self._select_unlocked(refresh=False)
-                avail, _ = self._available_entries()
-                if next_entry is not None and len(avail) == 1:
+                next_entry, _pending = self._select_unlocked(
+                    refresh=False,
+                    excluded_source_ids=failed_source_ids,
+                )
+                avail, _ = self._available_entries(
+                    excluded_source_ids=failed_source_ids,
+                )
+                if (
+                    next_entry is not None
+                    and len(avail) == 1
+                    and not (
+                        credential_id in failed_source_ids
+                        and next_entry.id != credential_id
+                    )
+                ):
                     # A single-entry pool cannot rotate. Returning its only
                     # entry reports a successful recovery without changing
                     # the credential, so the caller retries the same 401
@@ -2110,12 +3193,23 @@ class CredentialPool:
             # streak is stale (this mark WILL advance pool state).
             self._unmatched_rotation_streak = 0
             if entry is None:
-                entry = self._current_unlocked() or self._select_unlocked(refresh=False)[0]
+                current = self._current_unlocked()
+                if current is not None and current.id in failed_source_ids:
+                    current = None
+                entry = current or self._select_unlocked(
+                    refresh=False,
+                    excluded_source_ids=failed_source_ids,
+                )[0]
             if entry is None:
                 return None
             _label = entry.label or entry.id[:8]
             self._mark_exhausted(
-                entry, status_code, error_context, failure_reason=failure_reason
+                entry,
+                status_code,
+                error_context,
+                persist=False,
+                failure_reason=failure_reason,
+                source_validated=True,
             )
             # A 402/429/401 is an API-key–level failure: the account is out of
             # balance, rate-limited, or its key is rejected.  The same key can
@@ -2130,7 +3224,6 @@ class CredentialPool:
             # "no available entries" state and let the error propagate.
             failed_runtime_key = getattr(entry, "runtime_api_key", None)
             if identity_supplied and failed_runtime_key:
-                siblings_marked = False
                 for sibling in self._entries:
                     if sibling.id == entry.id:
                         continue
@@ -2141,10 +3234,8 @@ class CredentialPool:
                             error_context,
                             persist=False,
                             failure_reason=failure_reason,
+                            source_validated=True,
                         )
-                        siblings_marked = True
-                if siblings_marked:
-                    self._persist()
             # Re-read the updated entry to log the correct terminal state.
             updated_entry = next(
                 (e for e in self._entries if e.id == entry.id), entry,
@@ -2161,7 +3252,10 @@ class CredentialPool:
                     _label, status_code,
                 )
             self._current_id = None
-            next_entry, _pending = self._select_unlocked(refresh=False)
+            next_entry, _pending = self._select_unlocked(
+                refresh=False,
+                excluded_source_ids=failed_source_ids,
+            )
             if next_entry:
                 _next_label = next_entry.label or next_entry.id[:8]
                 logger.info("credential pool: rotated to %s", _next_label)
@@ -2175,7 +3269,18 @@ class CredentialPool:
         a stable tie-breaker. When every credential is already at the soft cap,
         still return the least-leased one instead of blocking.
         """
-        chosen_id, pending_refresh = self._acquire_lease_under_lock(credential_id)
+        entry_ids = {credential_id} if credential_id is not None else None
+        failed_source_ids = self._validate_source_owned_codex_entries(entry_ids)
+        if failed_source_ids:
+            chosen_id, pending_refresh = self._acquire_lease_under_lock(
+                credential_id,
+                excluded_source_ids=failed_source_ids,
+            )
+        else:
+            chosen_id, pending_refresh = self._acquire_lease_under_lock(
+                credential_id,
+            )
+        self._persist_pending_changes()
         if pending_refresh:
             self._refresh_pending_entries(pending_refresh)
             # Mirror select(): if nothing was leasable but we just refreshed
@@ -2185,20 +3290,57 @@ class CredentialPool:
             # caller sees "no credentials available" and fails a request that
             # should have gone through.
             if chosen_id is None:
-                chosen_id, _ = self._acquire_lease_under_lock(credential_id)
+                failed_source_ids = self._validate_source_owned_codex_entries(
+                    entry_ids,
+                )
+                if failed_source_ids:
+                    chosen_id, _ = self._acquire_lease_under_lock(
+                        credential_id,
+                        excluded_source_ids=failed_source_ids,
+                    )
+                else:
+                    chosen_id, _ = self._acquire_lease_under_lock(
+                        credential_id,
+                    )
+                self._persist_pending_changes()
         return chosen_id
 
     def _acquire_lease_under_lock(
-        self, credential_id: Optional[str],
+        self,
+        credential_id: Optional[str],
+        *,
+        excluded_source_ids: Optional[Set[str]] = None,
     ) -> Tuple[Optional[str], List[tuple]]:
         """Run lease acquisition under the lock, returning id + pending refreshes."""
         with self._lock:
             if credential_id:
+                if excluded_source_ids and credential_id in excluded_source_ids:
+                    return None, []
+                candidate = next(
+                    (
+                        entry
+                        for entry in self._entries
+                        if entry.id == credential_id
+                    ),
+                    None,
+                )
+                if candidate is None:
+                    return None, []
                 self._active_leases[credential_id] = self._active_leases.get(credential_id, 0) + 1
                 self._current_id = credential_id
                 return credential_id, []
 
-            available, pending_refresh = self._available_entries(clear_expired=True, refresh=True)
+            if excluded_source_ids:
+                available, pending_refresh = self._available_entries(
+                    clear_expired=True,
+                    refresh=True,
+                    excluded_source_ids=excluded_source_ids,
+                )
+            else:
+                available, pending_refresh = self._available_entries(
+                    clear_expired=True,
+                    refresh=True,
+                )
             if not available:
                 return None, pending_refresh
 
@@ -2226,7 +3368,14 @@ class CredentialPool:
 
     def try_refresh_current(self) -> Optional[PooledCredential]:
         with self._lock:
-            return self._try_refresh_current_unlocked()
+            entry = self._current_unlocked()
+        if entry is None:
+            return None
+        refreshed = self._refresh_entry(entry, force=True)
+        if refreshed is not None:
+            with self._lock:
+                self._current_id = refreshed.id
+        return refreshed
 
     def try_refresh_matching(
         self,
@@ -2241,9 +3390,10 @@ class CredentialPool:
         the normal proactive refresh; the forced refresh below must consume a
         rotating refresh token exactly once.
         """
+        failed_source_ids = self._validate_source_owned_codex_entries()
         with self._lock:
             entry = None
-            if credential_id:
+            if credential_id and credential_id not in failed_source_ids:
                 entry = next(
                     (
                         candidate
@@ -2258,70 +3408,77 @@ class CredentialPool:
                         (
                             candidate
                             for candidate in self._entries
-                            if candidate.runtime_api_key == api_key_hint
+                            if candidate.id not in failed_source_ids
+                            and candidate.runtime_api_key == api_key_hint
                         ),
                         None,
                     )
                 else:
-                    entry = self._current_unlocked() or self._select_unlocked(
-                        refresh=False
+                    current = self._current_unlocked()
+                    if current is not None and current.id in failed_source_ids:
+                        current = None
+                    entry = current or self._select_unlocked(
+                        refresh=False,
+                        excluded_source_ids=failed_source_ids,
                     )[0]
             if entry is None:
                 return None
             self._current_id = entry.id
-            return self._try_refresh_current_unlocked()
-
-    def _try_refresh_current_unlocked(self) -> Optional[PooledCredential]:
-        entry = self._current_unlocked()
-        if entry is None:
-            return None
+        self._persist_pending_changes()
         refreshed = self._refresh_entry(entry, force=True)
         if refreshed is not None:
-            self._current_id = refreshed.id
+            with self._lock:
+                self._current_id = refreshed.id
         return refreshed
 
     def reset_statuses(self) -> int:
+        failed_source_ids = self._validate_source_owned_codex_entries()
         with self._lock:
             count = 0
-            new_entries = []
-            for entry in self._entries:
+            reset_ids: Set[str] = set()
+            for entry in list(self._entries):
+                if entry.id in failed_source_ids:
+                    continue
                 if entry.last_status or entry.last_status_at or entry.last_error_code:
-                    new_entries.append(
-                        replace(
-                            entry,
-                            last_status=None,
-                            last_status_at=None,
-                            last_error_code=None,
-                            last_error_reason=None,
-                            last_error_message=None,
-                            last_error_reset_at=None,
-                        )
+                    updated = replace(
+                        entry,
+                        last_status=None,
+                        last_status_at=None,
+                        last_error_code=None,
+                        last_error_reason=None,
+                        last_error_message=None,
+                        last_error_reset_at=None,
                     )
+                    self._replace_entry(entry, updated)
+                    reset_ids.add(entry.id)
                     count += 1
-                else:
-                    new_entries.append(entry)
             if count:
-                self._entries = new_entries
-                self._persist()
-            return count
+                self._source_status_reset_ids.update(
+                    entry.id
+                    for entry in self._entries
+                    if entry.id in reset_ids
+                    and self._is_trusted_codex_source_owned(entry)
+                )
+        self._persist_pending_changes()
+        return count
 
     def remove_index(self, index: int) -> Optional[PooledCredential]:
+        self._validate_source_owned_codex_entries()
         with self._lock:
             if index < 1 or index > len(self._entries):
                 return None
             removed = self._entries.pop(index - 1)
-            self._entries = [
-                replace(entry, priority=new_priority)
-                for new_priority, entry in enumerate(self._entries)
-            ]
-            write_credential_pool(
-                self.provider,
-                [entry.to_dict() for entry in self._entries],
-                removed_ids=[removed.id],
-            )
+            for new_priority, entry in enumerate(list(self._entries)):
+                if entry.priority != new_priority:
+                    self._replace_entry(
+                        entry,
+                        replace(entry, priority=new_priority),
+                    )
+            self._pending_removed_entries.append(removed)
             if self._current_id == removed.id:
                 self._current_id = None
-            return removed
+        self._persist_pending_changes()
+        return removed
 
     def resolve_target(self, target: Any) -> Tuple[Optional[int], Optional[PooledCredential], Optional[str]]:
         raw = str(target or "").strip()
@@ -2350,11 +3507,13 @@ class CredentialPool:
             return None, None, f'No credential matching "{raw}".'
 
     def add_entry(self, entry: PooledCredential) -> PooledCredential:
+        self._validate_source_owned_codex_entries()
         with self._lock:
             entry = replace(entry, priority=_next_priority(self._entries))
             self._entries.append(entry)
-            self._persist()
-            return entry
+            self._dirty_entry_ids.add(entry.id)
+        self._persist_pending_changes()
+        return entry
 
 
 def _upsert_entry(entries: List[PooledCredential], provider: str, source: str, payload: Dict[str, Any]) -> bool:
@@ -2450,10 +3609,83 @@ def _normalize_pool_priorities(provider: str, entries: List[PooledCredential]) -
     return changed
 
 
-def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tuple[bool, Set[str]]:
+def _codex_source_pool_alias(
+    source_path: Path,
+    state: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Return the owning Codex ``device_code`` alias for a singleton state."""
+    source_store = auth_mod._load_auth_store(source_path)
+    pool = source_store.get("credential_pool")
+    persisted = pool.get("openai-codex") if isinstance(pool, dict) else None
+    if not isinstance(persisted, list):
+        return None
+
+    aliases = [
+        item
+        for item in persisted
+        if isinstance(item, dict) and item.get("source") == "device_code"
+    ]
+    if not aliases:
+        return None
+
+    tokens = state.get("tokens")
+    if isinstance(tokens, dict):
+        access_token = str(tokens.get("access_token") or "")
+        refresh_token = str(tokens.get("refresh_token") or "")
+        for alias in aliases:
+            if (
+                str(alias.get("access_token") or "") == access_token
+                and str(alias.get("refresh_token") or "") == refresh_token
+            ):
+                return dict(alias)
+    return dict(aliases[0])
+
+
+def _loaded_codex_source_owner_kind(entry: PooledCredential) -> str:
+    """Classify trusted fallback ownership while its source state is readable."""
+    source_path = entry.source_store_path
+    if source_path is None or entry.source != "device_code":
+        return "pool"
+    try:
+        source_store = auth_mod._load_auth_store(source_path)
+        providers = source_store.get("providers")
+        state = providers.get("openai-codex") if isinstance(providers, dict) else None
+        tokens = state.get("tokens") if isinstance(state, dict) else None
+        alias = (
+            _codex_source_pool_alias(source_path, state)
+            if isinstance(state, dict) and isinstance(tokens, dict)
+            else None
+        )
+    except Exception:
+        return "pool"
+    if (
+        alias is not None
+        and str(alias.get("id") or "") == entry.id
+        and str(alias.get("access_token") or "")
+        == str(tokens.get("access_token") or "")
+        and str(alias.get("refresh_token") or "")
+        == str(tokens.get("refresh_token") or "")
+    ):
+        return "singleton"
+    return "pool"
+
+
+def _seed_from_singletons(
+    provider: str,
+    entries: List[PooledCredential],
+) -> Tuple[bool, Set[str]]:
     changed = False
     active_sources: Set[str] = set()
     auth_store = _load_auth_store()
+    active_pool = auth_store.get("credential_pool")
+    local_entries = (
+        active_pool.get(provider) if isinstance(active_pool, dict) else None
+    )
+    local_entry_ids = {
+        str(entry.get("id"))
+        for entry in local_entries or []
+        if isinstance(entry, dict) and entry.get("id")
+    }
 
     # Shared suppression gate — used at every upsert site so
     # `hermes auth remove <provider> <N>` is stable across all source types.
@@ -2759,7 +3991,10 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
         if _is_suppressed(provider, "device_code"):
             return changed, active_sources
 
-        state = _load_provider_state(auth_store, "openai-codex")
+        state, source_path = auth_mod._load_provider_state_with_source(
+            auth_store,
+            "openai-codex",
+        )
         tokens = state.get("tokens") if isinstance(state, dict) else None
         # Hermes owns its own Codex auth state — we do NOT auto-import from
         # ~/.codex/auth.json at pool-load time.  OAuth refresh tokens are
@@ -2767,23 +4002,80 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
         # refresh_token_reused race failures.  Users who want to adopt
         # existing Codex CLI credentials get a one-time, explicit prompt
         # via `hermes auth openai-codex`.
-        if isinstance(tokens, dict) and tokens.get("access_token"):
+        if (
+            isinstance(state, dict)
+            and isinstance(tokens, dict)
+            and tokens.get("access_token")
+        ):
             active_sources.add("device_code")
             custom_label = str(state.get("label") or "").strip()
-            changed |= _upsert_entry(
-                entries,
-                provider,
-                "device_code",
-                {
-                    "source": "device_code",
-                    "auth_type": AUTH_TYPE_OAUTH,
-                    "access_token": tokens.get("access_token", ""),
-                    "refresh_token": tokens.get("refresh_token"),
-                    "base_url": "https://chatgpt.com/backend-api/codex",
-                    "last_refresh": state.get("last_refresh"),
-                    "label": custom_label or label_from_token(tokens.get("access_token", ""), "device_code"),
-                },
+            payload = {
+                "source": "device_code",
+                "auth_type": AUTH_TYPE_OAUTH,
+                "access_token": tokens.get("access_token", ""),
+                "refresh_token": tokens.get("refresh_token"),
+                "base_url": "https://chatgpt.com/backend-api/codex",
+                "last_refresh": state.get("last_refresh"),
+                "label": custom_label
+                or label_from_token(tokens.get("access_token", ""), "device_code"),
+            }
+            active_path = auth_mod._auth_file_path()
+            borrowed = bool(
+                source_path is not None
+                and not auth_mod._same_path(source_path, active_path)
             )
+            if borrowed and source_path is not None:
+                alias = _codex_source_pool_alias(source_path, state)
+                if alias is not None:
+                    token_changed = (
+                        alias.get("access_token") != payload["access_token"]
+                        or alias.get("refresh_token") != payload["refresh_token"]
+                    )
+                    alias_payload = dict(alias)
+                    alias_payload.update(
+                        {
+                            key: value
+                            for key, value in payload.items()
+                            if key != "label"
+                        }
+                    )
+                    if not alias_payload.get("label"):
+                        alias_payload["label"] = payload["label"]
+                    if token_changed:
+                        for status_field in (
+                            "last_status",
+                            "last_status_at",
+                            "last_error_code",
+                            "last_error_reason",
+                            "last_error_message",
+                            "last_error_reset_at",
+                        ):
+                            alias_payload[status_field] = None
+                    payload = alias_payload
+
+                local_shadow_present = any(
+                    entry.source == "device_code" and entry.id in local_entry_ids
+                    for entry in entries
+                )
+                entries[:] = [
+                    entry for entry in entries if entry.source != "device_code"
+                ]
+                payload.setdefault("id", uuid.uuid4().hex[:6])
+                payload.setdefault("priority", _next_priority(entries))
+                borrowed_entry = PooledCredential.from_dict(provider, payload)
+                entries.append(
+                    replace(borrowed_entry, source_store_path=source_path)
+                )
+                # Adding a runtime-only borrowed alias is not a profile write.
+                # Only pre-existing copied profile rows require cleanup.
+                changed |= local_shadow_present
+            else:
+                changed |= _upsert_entry(
+                    entries,
+                    provider,
+                    "device_code",
+                    payload,
+                )
 
     elif provider == "xai-oauth":
         # When the user logs in via ``hermes model`` -> xAI Grok OAuth,
@@ -2988,6 +4280,12 @@ def _prune_stale_seeded_entries(
         # (e.g. an `hermes auth` command that confirmed the source is gone).
         if entry.source.startswith("env:"):
             return prune_env_sources
+        # Codex may retain independent device-code rows on chains other than
+        # the current singleton. Terminal quarantine removes only aliases that
+        # share the rejected singleton chain; absence of singleton state alone
+        # is not authority to delete the unrelated rows that remain in pool.
+        if entry.provider == "openai-codex" and entry.source == "device_code":
+            return False
         # File-backed singletons (device-code OAuth, claude_code) and Hermes
         # PKCE should disappear from the pool when their backing file is gone.
         return (
@@ -3083,9 +4381,20 @@ def _seed_custom_pool(pool_key: str, entries: List[PooledCredential]) -> Tuple[b
 
 def load_pool(provider: str) -> CredentialPool:
     provider = (provider or "").strip().lower()
+    active_store = _load_auth_store()
+    active_pool = active_store.get("credential_pool")
+    active_entries = (
+        active_pool.get(provider) if isinstance(active_pool, dict) else None
+    )
+    local_raw_entries = list(active_entries) if isinstance(active_entries, list) else []
+    local_entry_ids = {
+        str(entry.get("id"))
+        for entry in local_raw_entries
+        if isinstance(entry, dict) and entry.get("id")
+    }
     raw_entries = read_credential_pool(provider)
     disk_ids = {
-        entry.get("id")
+        str(entry.get("id"))
         for entry in raw_entries
         if isinstance(entry, dict) and entry.get("id")
     }
@@ -3094,7 +4403,14 @@ def load_pool(provider: str) -> CredentialPool:
         and sanitize_borrowed_credential_payload(payload, provider) != payload
         for payload in raw_entries
     )
-    entries = [PooledCredential.from_dict(provider, payload) for payload in raw_entries]
+    entries = []
+    for payload in raw_entries:
+        entry = PooledCredential.from_dict(provider, payload)
+        if provider == "openai-codex":
+            source_path = auth_mod._credential_pool_row_source_path(payload)
+            if source_path is not None:
+                entry = replace(entry, source_store_path=source_path)
+        entries.append(entry)
     raw_needs_auth_normalization = any(
         isinstance(payload, dict)
         and _normalize_pool_auth_type(
@@ -3108,8 +4424,6 @@ def load_pool(provider: str) -> CredentialPool:
         # A profile may be reading this provider from the global-root fallback.
         # Keep that fallback read-only: only the store that owns these rows may
         # rewrite them. Loading the default/root profile will heal global rows.
-        active_pool = _load_auth_store().get("credential_pool")
-        active_entries = active_pool.get(provider) if isinstance(active_pool, dict) else None
         raw_needs_auth_normalization = bool(active_entries)
 
     if provider.startswith(CUSTOM_POOL_PREFIX):
@@ -3138,10 +4452,34 @@ def load_pool(provider: str) -> CredentialPool:
         changed |= _normalize_pool_priorities(provider, entries)
 
     if changed:
-        new_ids = {entry.id for entry in entries}
+        persisted_entries = [
+            entry
+            for entry in entries
+            if not _is_source_owned_elsewhere(entry)
+        ]
+        new_ids = {entry.id for entry in persisted_entries}
+        persisted_disk_ids = (
+            local_entry_ids
+            if any(_is_source_owned_elsewhere(entry) for entry in entries)
+            else disk_ids
+        )
         write_credential_pool(
             provider,
-            [entry.to_dict() for entry in sorted(entries, key=lambda item: item.priority)],
-            removed_ids=disk_ids - new_ids,
+            [
+                entry.to_dict()
+                for entry in sorted(
+                    persisted_entries,
+                    key=lambda item: item.priority,
+                )
+            ],
+            removed_ids=persisted_disk_ids - new_ids,
         )
-    return CredentialPool(provider, entries)
+    pool = CredentialPool(provider, entries)
+    if provider == "openai-codex":
+        for entry in pool.entries():
+            if entry.source_store_path is not None:
+                pool._trust_codex_source_owner(
+                    entry,
+                    owner_kind=_loaded_codex_source_owner_kind(entry),
+                )
+    return pool
