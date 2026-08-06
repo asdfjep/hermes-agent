@@ -355,6 +355,105 @@ class TestConfig:
         assert captured["idle_timeout"] == 0
         assert captured["llm_provider"] == "openai"
 
+    def test_get_client_serializes_background_start_race(self, monkeypatch):
+        import threading
+
+        created = []
+
+        class FakeHindsightEmbedded:
+            def __init__(self, **kwargs):
+                time.sleep(0.05)
+                created.append(kwargs)
+
+        monkeypatch.setitem(sys.modules, "hindsight", SimpleNamespace(HindsightEmbedded=FakeHindsightEmbedded))
+        monkeypatch.setattr("plugins.memory.hindsight._check_local_runtime", lambda: (True, ""))
+
+        p = HindsightMemoryProvider(SimpleNamespace(llm=SimpleNamespace()))
+        p._mode = "local_embedded"
+        p._config = {
+            "profile": "jarpis",
+            "llm_provider": "hermes",
+            "llm_model": "ignored",
+            "bank_id": "jarpis",
+            "idle_timeout": 0,
+        }
+        p._bank_id = "jarpis"
+        results = []
+        errors = []
+
+        def get_client():
+            try:
+                results.append(p._get_client())
+            except Exception as exc:  # pragma: no cover - assertion below reports it
+                errors.append(exc)
+
+        threads = [threading.Thread(target=get_client) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2.0)
+
+        try:
+            assert not errors
+            assert len(results) == 2
+            assert results[0] is results[1]
+            assert len(created) == 1
+        finally:
+            p.shutdown()
+
+    def test_get_client_waits_for_background_daemon_start(self):
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+        client = object()
+        p = HindsightMemoryProvider()
+        p._client = client
+        p._timeout = 2
+
+        def background_start():
+            started.set()
+            release.wait(timeout=2.0)
+
+        daemon_thread = threading.Thread(target=background_start)
+        p._daemon_thread = daemon_thread
+        daemon_thread.start()
+        results = []
+        caller = threading.Thread(target=lambda: results.append(p._get_client()))
+        caller.start()
+        try:
+            assert started.wait(timeout=1.0)
+            time.sleep(0.05)
+            assert results == []
+            release.set()
+            caller.join(timeout=2.0)
+            assert results == [client]
+        finally:
+            release.set()
+            caller.join(timeout=2.0)
+            daemon_thread.join(timeout=2.0)
+            p._client = None
+            p._daemon_thread = None
+
+    def test_hermes_inheritance_uses_stable_database_independent_of_daemon_profile(self):
+        provider = HindsightMemoryProvider()
+        assert provider._effective_embedded_database_url(
+            {"profile": "jarpis", "llm_provider": "hermes"},
+            inherit_hermes_llm=True,
+        ) == "pg0://hindsight-embed-jarpis"
+        assert provider._effective_embedded_database_url(
+            {"profile": "jarpis", "llm_provider": "openai"},
+            inherit_hermes_llm=False,
+        ) is None
+        assert provider._effective_embedded_database_url(
+            {
+                "profile": "jarpis",
+                "llm_provider": "hermes",
+                "database_url": "postgresql://managed/hindsight",
+            },
+            inherit_hermes_llm=True,
+        ) == "postgresql://managed/hindsight"
+
 
 class TestPostSetup:
     def test_setup_cancel_at_mode_picker_writes_nothing(self, tmp_path, monkeypatch):
@@ -1147,6 +1246,27 @@ class TestAvailability:
         p = HindsightMemoryProvider()
         assert not p.is_available()
 
+    def test_missing_local_runtime_emits_actionable_warning(self, tmp_path, monkeypatch, caplog):
+        monkeypatch.setattr(
+            "plugins.memory.hindsight.get_hermes_home",
+            lambda: tmp_path / "nonexistent",
+        )
+        monkeypatch.setenv("HINDSIGHT_MODE", "local_embedded")
+
+        def _raise(_name):
+            raise ModuleNotFoundError("No module named 'hindsight'")
+
+        monkeypatch.setattr(
+            "plugins.memory.hindsight.importlib.import_module",
+            _raise,
+        )
+
+        with caplog.at_level("WARNING", logger="plugins.memory.hindsight"):
+            assert not HindsightMemoryProvider().is_available()
+
+        assert "hindsight-all" in caplog.text
+        assert "hermes memory setup" in caplog.text
+
     def test_initialize_disables_local_mode_when_runtime_import_fails(self, tmp_path, monkeypatch):
         config = {"mode": "local_embedded"}
         config_path = tmp_path / "hindsight" / "config.json"
@@ -1248,11 +1368,13 @@ class TestShutdown:
 
         provider._mode = "local_embedded"
         provider._client = embedded
+        provider._embedded_profile_override = "jarpis-hermes-test-instance"
 
         provider.shutdown()
 
         inner_client.aclose.assert_awaited_once()
-        embedded.close.assert_called_once()
+        embedded.close.assert_called_once_with(stop_daemon=True)
+        embedded._manager.stop.assert_called_once_with("jarpis-hermes-test-instance")
         assert embedded._client is None
         assert provider._client is None
 
