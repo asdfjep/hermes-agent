@@ -304,6 +304,7 @@ export function useSessionActions({
       // terminal. The terminal itself stays alive (tool panels collapse to a
       // rail, PTYs are never torn down); only the fronting flag is cleared.
       setTerminalTakeover(false)
+      revealTreePane('workspace')
       // Clear the durable route intent synchronously, before React Router
       // publishes /new. Submit uses that intent to heal an existing-session
       // rebind race, so leaving the old id here could revive it on a very fast
