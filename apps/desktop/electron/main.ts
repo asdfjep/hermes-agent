@@ -32,6 +32,7 @@ import {
 import nodePty from 'node-pty'
 
 import { classifyActiveRuntime } from './active-runtime-state'
+import { applyAppUpdate, checkAppUpdate, shouldUseAppUpdater } from './app-updater'
 import { stopBackendChild as stopBackendChildImpl } from './backend-child'
 import { dashboardFallbackArgs, sourceDeclaresServe } from './backend-command'
 import { createBackendConnectionState } from './backend-connection-state'
@@ -49,6 +50,14 @@ import { shouldLatchBackendStartFailure, shouldLatchRemoteReauthFailure } from '
 import { detectRemoteDisplay, isWindowsBinaryPathInWsl, isWslEnvironment } from './bootstrap-platform'
 import { decideBootstrapRepair } from './bootstrap-repair-guard'
 import { runBootstrap } from './bootstrap-runner'
+import { latestReleaseFromLsRemote, needsRematerialization, resolveChannel, resolvePayload } from './bundled-runtime'
+import {
+  adoptionManifest,
+  decideAdoption,
+  executeAdoptionCheckout,
+  gatherGitFacts,
+  type GitRunner
+} from './bundled-runtime'
 import { applyConnectionChange, resolveTerminalConnection } from './connection-apply'
 import {
   authModeFromStatus,
@@ -462,8 +471,10 @@ const SOURCE_REPO_ROOT = path.resolve(APP_ROOT, '../..')
 // build hasn't been invoked, or schema mismatch). Callers must handle null.
 //
 // Schema:
-//   { schemaVersion: 1, commit, branch, builtAt, dirty, source }
-const INSTALL_STAMP_SCHEMA_VERSION = 1
+//   schema 1: { commit, branch, builtAt, dirty, source }
+//   schema 2 adds immutable-package provenance: baseVersion, displayVersion,
+//   distance, and distribution.
+const INSTALL_STAMP_SCHEMA_VERSION = 2
 
 function loadInstallStamp() {
   // Try packaged location first (resources/install-stamp.json), then the
@@ -481,7 +492,7 @@ function loadInstallStamp() {
       const parsed = JSON.parse(raw)
 
       if (parsed && typeof parsed === 'object' && typeof parsed.commit === 'string' && parsed.commit.length >= 7) {
-        if (parsed.schemaVersion !== INSTALL_STAMP_SCHEMA_VERSION) {
+        if (parsed.schemaVersion !== 1 && parsed.schemaVersion !== INSTALL_STAMP_SCHEMA_VERSION) {
           console.warn(
             `[hermes] install-stamp.json schemaVersion ${parsed.schemaVersion} != expected ${INSTALL_STAMP_SCHEMA_VERSION}; ignoring`
           )
@@ -493,9 +504,18 @@ function loadInstallStamp() {
           schemaVersion: parsed.schemaVersion,
           commit: parsed.commit,
           branch: parsed.branch || null,
+          baseVersion: typeof parsed.baseVersion === 'string' ? parsed.baseVersion : null,
+          displayVersion: typeof parsed.displayVersion === 'string' ? parsed.displayVersion : null,
+          distance: typeof parsed.distance === 'number' && parsed.distance >= 0 ? parsed.distance : null,
+          distribution: typeof parsed.distribution === 'string' ? parsed.distribution : null,
           builtAt: parsed.builtAt || null,
           dirty: Boolean(parsed.dirty),
           source: parsed.source || null,
+          // Bundled desktop builds: payload marks the artifact as carrying
+          // offline agent payloads, tag pins the release they came from.
+          // bundled-runtime.ts and the app updater key on these two.
+          payload: parsed.payload === true,
+          tag: typeof parsed.tag === 'string' && parsed.tag ? parsed.tag : null,
           path: p
         })
       }
@@ -2463,7 +2483,88 @@ async function resolveHealedBranch(updateRoot, branch) {
   return 'main'
 }
 
+/**
+ * Update check for a source checkout on the stable channel: how many
+ * releases is the checkout behind, not how many commits behind main.
+ * The apply path stays `hermes update` (which resolves the stable channel
+ * itself and fast-forwards to the tag).
+ */
+async function checkStableChannelUpdates() {
+  const updateRoot = resolveUpdateRoot()
+
+  if (!directoryExists(path.join(updateRoot, '.git'))) {
+    return {
+      supported: false,
+      reason: 'not-a-git-checkout',
+      message: `${updateRoot} isn't a git checkout — desktop self-update only runs against a source install.`,
+      hermesRoot: updateRoot,
+      channel: 'stable'
+    }
+  }
+
+  const [tags, currentSha, dirtyStr] = await Promise.all([
+    runGit(['ls-remote', '--tags', OFFICIAL_REPO_HTTPS_URL, 'v*'], { cwd: updateRoot }),
+    runGit(['rev-parse', 'HEAD'], { cwd: updateRoot }).then(r => r.stdout.trim()),
+    runGit(['status', '--porcelain'], { cwd: updateRoot }).then(r => r.stdout.trim())
+  ])
+
+  if (tags.code !== 0) {
+    return {
+      supported: true,
+      channel: 'stable',
+      error: 'fetch-failed',
+      message: firstLine(tags.stderr) || 'git ls-remote --tags failed.',
+      hermesRoot: updateRoot,
+      fetchedAt: Date.now()
+    }
+  }
+
+  const latest = latestReleaseFromLsRemote(tags.stdout)
+
+  if (!latest) {
+    return {
+      supported: true,
+      channel: 'stable',
+      error: 'no-release-tags',
+      message: 'No final release tag (vX.Y.Z) exists on the remote yet.',
+      hermesRoot: updateRoot,
+      fetchedAt: Date.now()
+    }
+  }
+
+  // behind is release-granular on this channel: 0 = on the latest release,
+  // 1 = a newer release exists. The renderer shows the tag, not a count.
+  return {
+    supported: true,
+    channel: 'stable',
+    branch: null,
+    behind: currentSha === latest.sha ? 0 : 1,
+    currentSha,
+    targetSha: latest.sha,
+    latestTag: latest.tag,
+    commits: [],
+    dirty: dirtyStr.length > 0,
+    hermesRoot: updateRoot,
+    fetchedAt: Date.now()
+  }
+}
+
 async function checkUpdates() {
+  // Bundled installs update through the app updater (GitHub Releases feed),
+  // not through git. The gate reads the install manifest, so an ejected
+  // checkout falls through to the git paths below.
+  if (bundledUpdaterActive()) {
+    return checkAppUpdate(app.getVersion())
+  }
+
+  // Source install on the stable channel (an ejected bundled install, or a
+  // manual channel switch): compare against the newest release tag, not
+  // against the tip of main. A commits-behind-main count is meaningless
+  // vocabulary on this channel and reads as an alarming +N.
+  if (resolveChannel(readJson(INSTALL_MANIFEST_PATH) as any) === 'stable') {
+    return checkStableChannelUpdates()
+  }
+
   const updateRoot = resolveUpdateRoot()
   let { branch } = readDesktopUpdateConfig()
   const gitDir = path.join(updateRoot, '.git')
@@ -2844,6 +2945,22 @@ async function releaseBackendLock(updateRoot, tag) {
 async function applyUpdates(opts = {}) {
   if (updateInFlight) {
     throw new Error('An update is already in progress.')
+  }
+
+  // Bundled installs: download the new app from the GitHub Releases feed,
+  // then quit and install. After the relaunch, the marker-tag mismatch
+  // triggers the offline agent rebuild — no git, no venv mutation while
+  // the app runs, and the Windows setup-binary handoff is unnecessary.
+  if (bundledUpdaterActive()) {
+    updateInFlight = true
+
+    try {
+      return await applyAppUpdate(percent =>
+        emitUpdateProgress({ stage: 'download', message: 'Downloading the app update…', percent })
+      )
+    } finally {
+      updateInFlight = false
+    }
   }
 
   updateInFlight = true
@@ -3613,6 +3730,121 @@ function readBootstrapMarker() {
   return readJson(BOOTSTRAP_COMPLETE_MARKER)
 }
 
+// ─── Silent adoption of pristine legacy checkouts (plan §1.4) ───────────────
+//
+// This flow runs once per launch, BEFORE backend resolution reads the
+// marker and the manifest. A bundled build can meet a pristine legacy
+// checkout: no install manifest, a clean tree, on main, and HEAD an
+// ancestor of the payload tag. Then the flow fast-forwards the checkout to
+// the release tag and marks it bundled/auto-adopted. Every ambiguous input
+// skips silently. A refused adoption means the checkout boots through the
+// legacy path, and a future launch or release tries again. The flow runs
+// at launch, in a fresh process, before the backend spawns. It NEVER runs
+// inside `hermes update`. The update process executes post-pull steps from
+// pre-pull modules, so it only stages. Fresh processes apply.
+
+const INSTALL_MANIFEST_PATH = path.join(ACTIVE_HERMES_ROOT, '.hermes-install.json')
+
+/**
+ * True when app updates go through electron-updater instead of git.
+ * Reads the manifest on every call. An eject flips the manifest to source
+ * mode, and the next check must honor that without an app restart.
+ */
+function bundledUpdaterActive(): boolean {
+  const stamp = INSTALL_STAMP as any
+  const manifest = readJson(INSTALL_MANIFEST_PATH) as any
+
+  return shouldUseAppUpdater({
+    stampHasPayload: Boolean(stamp && stamp.payload),
+    installMode: manifest && typeof manifest.installMode === 'string' ? manifest.installMode : null,
+    isPackaged: app.isPackaged
+  })
+}
+
+const adoptionGitRunner: GitRunner = (args, cwd) => {
+  try {
+    const stdout = execFileSync('git', ['-c', 'windows.appendAtomically=false', ...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 120_000,
+      ...hiddenWindowsChildOptions()
+    })
+
+    return { code: 0, stdout: String(stdout) }
+  } catch (err: any) {
+    return { code: typeof err?.status === 'number' ? err.status : -1, stdout: String(err?.stdout || '') }
+  }
+}
+
+/** Count the days since the last fetch of the checkout (FETCH_HEAD mtime).
+ * This is a conservative proxy for "a person runs hermes update here".
+ * Returns null when no fetch occurred. */
+function daysSinceLastFetch(activeRoot: string): number | null {
+  try {
+    const st = fs.statSync(path.join(activeRoot, '.git', 'FETCH_HEAD'))
+
+    return (Date.now() - st.mtimeMs) / 86_400_000
+  } catch {
+    return null
+  }
+}
+
+function maybeAutoAdopt() {
+  try {
+    const stamp = INSTALL_STAMP as any
+
+    // Thin builds can never adopt. Skip before any git probe spawns.
+    // Every dev run and every current CI build is a thin build.
+    if (stamp?.payload !== true || !stamp?.tag) {
+      return false
+    }
+
+    const facts = {
+      stampHasPayload: stamp?.payload === true,
+      stampTag: stamp?.tag || null,
+      installManifest: readJson(INSTALL_MANIFEST_PATH),
+      recentManualUpdateDays: daysSinceLastFetch(ACTIVE_HERMES_ROOT),
+      ...gatherGitFacts(ACTIVE_HERMES_ROOT, stamp?.tag || '', adoptionGitRunner)
+    }
+
+    const decision = decideAdoption(facts)
+
+    if (!decision.adopt) {
+      if (facts.stampHasPayload) {
+        rememberLog(`[adopt] not adopting: ${(decision as any).reason}`)
+      }
+
+      return false
+    }
+
+    rememberLog(`[adopt] pristine legacy checkout — fast-forwarding to ${stamp.tag} (reflog is the undo)`)
+
+    if (!executeAdoptionCheckout(ACTIVE_HERMES_ROOT, stamp.tag, adoptionGitRunner)) {
+      rememberLog('[adopt] checkout failed; staying in source mode')
+
+      return false
+    }
+
+    writeFileAtomic(
+      INSTALL_MANIFEST_PATH,
+      JSON.stringify(adoptionManifest(stamp.tag), null, 2) + '\n',
+      'utf8'
+    )
+    // Do NOT touch the bootstrap marker here. Its pinnedTag still names the
+    // previous materialization, so needsRematerialization() now fires. Then
+    // the normal bootstrap path re-materializes the venv and js offline
+    // from payloads.
+    rememberLog('[adopt] adopted into the bundled path (manageStyle: auto-adopted)')
+
+    return true
+  } catch (err: any) {
+    rememberLog(`[adopt] error (staying source): ${err?.message || err}`)
+
+    return false
+  }
+}
+
 // Marker-independent: is the canonical install at ACTIVE_HERMES_ROOT actually
 // runnable right now? A complete CLI install (`install.sh --include-desktop`)
 // or a DMG launch over a prior CLI install satisfies this WITHOUT the desktop
@@ -3648,6 +3880,11 @@ function writeBootstrapMarker(payload) {
     schemaVersion: BOOTSTRAP_MARKER_SCHEMA_VERSION,
     pinnedCommit: payload.pinnedCommit || null,
     pinnedBranch: payload.pinnedBranch || null,
+    // Bundled builds: the payload tag that this bootstrap materialized. The
+    // value is null on thin and network bootstraps. At launch, a comparison
+    // against the stamp tag triggers offline re-materialization after an
+    // app update.
+    pinnedTag: payload.pinnedTag || null,
     completedAt: new Date().toISOString(),
     desktopVersion: app.getVersion()
   }
@@ -3874,6 +4111,15 @@ function createActiveBackend(backendArgs) {
 }
 
 function resolveHermesBackend(backendArgs) {
+  // 0. Bundled builds: decide if a pristine legacy checkout adopts silently
+  //    into the bundled path (plan §1.4). This must run before the code
+  //    below reads the marker or the install manifest, because adoption
+  //    rewrites both. It is a no-op on thin builds and on every
+  //    non-pristine checkout. A successful adoption leaves the pinnedTag of
+  //    the marker stale on purpose. Then the re-materialization branch
+  //    below re-runs the bootstrap, which is now offline.
+  maybeAutoAdopt()
+
   // 1. Explicit override -- HERMES_DESKTOP_HERMES_ROOT points at a developer
   //    checkout. Honour it as-is (no bootstrap; the user is driving).
   const overrideRoot = process.env.HERMES_DESKTOP_HERMES_ROOT && path.resolve(process.env.HERMES_DESKTOP_HERMES_ROOT)
@@ -3908,7 +4154,30 @@ function resolveHermesBackend(backendArgs) {
   //    bootstrap when the runtime itself is unusable.
   const activeRuntime = activeRuntimeState()
 
-  if (activeRuntime.shouldUseActiveRuntime && !bootstrapRepairRequested) {
+  // Bundled builds: if the app updated (the stamp tag differs from the
+  // marker pinnedTag), the payloads of the PREVIOUS release materialized
+  // the runtime on disk. Re-run the bootstrap. It sources offline from the
+  // new payloads. The repository stage of install.sh/ps1 refuses ejected
+  // (source-mode) checkouts, so a user-managed agent is never touched.
+  // needsRematerialization also short-circuits on installMode:source to
+  // skip the unnecessary re-run.
+  const rematerializationNeeded =
+    activeRuntime.shouldUseActiveRuntime &&
+    !bootstrapRepairRequested &&
+    needsRematerialization(
+      readBootstrapMarker(),
+      INSTALL_STAMP as any,
+      readJson(path.join(ACTIVE_HERMES_ROOT, '.hermes-install.json'))
+    )
+
+  if (rematerializationNeeded) {
+    rememberLog(
+      `[bootstrap] app updated to payload tag ${(INSTALL_STAMP as any).tag}; ` +
+        're-materializing the agent runtime offline from bundled payloads'
+    )
+  }
+
+  if (activeRuntime.shouldUseActiveRuntime && !bootstrapRepairRequested && !rematerializationNeeded) {
     if (!activeRuntime.hasValidMarker) {
       rememberLog(
         `[bootstrap] Active Hermes runtime at ${ACTIVE_HERMES_ROOT} is usable but the bootstrap marker is missing or stale; skipping first-run bootstrap.`
@@ -3927,7 +4196,10 @@ function resolveHermesBackend(backendArgs) {
   //    do NOT write a bootstrap marker; the user did this themselves and we
   //    don't want to take ownership of an install we didn't perform.
   //    HERMES_DESKTOP_IGNORE_EXISTING=1 forces the bootstrap path for testing.
-  if (process.env.HERMES_DESKTOP_IGNORE_EXISTING !== '1') {
+  //    This step is skipped when re-materialization is pending. The PATH
+  //    hermes usually points into the ACTIVE_HERMES_ROOT venv that we are
+  //    about to refresh.
+  if (process.env.HERMES_DESKTOP_IGNORE_EXISTING !== '1' && !rematerializationNeeded) {
     let hermesCommand = null
     const hermesOverride = process.env.HERMES_DESKTOP_HERMES
 
@@ -3998,7 +4270,7 @@ function resolveHermesBackend(backendArgs) {
   // 5. Last-ditch: pip-installed hermes_cli module via system Python.
   //    Same rationale as #4 -- the user installed this; we use it but don't
   //    take ownership.
-  const python = findSystemPython()
+  const python = rematerializationNeeded ? null : findSystemPython()
 
   if (python) {
     // Same smoke-test rationale as step 4: a system Python in the
@@ -4110,6 +4382,11 @@ async function ensureRuntime(backend) {
       hermesHome: HERMES_HOME,
       logRoot: path.join(HERMES_HOME, 'logs'),
       abortSignal: bootstrapAbortController.signal,
+      // Bundled builds carry an agent-payload tree in resources. The
+      // install stages source from it offline, with a per-item fallback to
+      // the network. Thin builds resolve null and bootstrap exactly as
+      // before.
+      payloadDir: (resolvePayload(process.resourcesPath) || ({} as any)).dir || null,
       onEvent: ev => {
         // Tee every bootstrap event to (a) the desktop log for forensics
         // and (b) the renderer for live progress UI. Either may be absent;
@@ -11432,35 +11709,16 @@ ipcMain.handle('hermes:updates:branch:set', async (_event, name) => {
   return { branch }
 })
 
-// Resolve the canonical Hermes version (the one `release.py` bumps in
-// hermes_cli/__init__.py + pyproject.toml) so the desktop About panel shows the
-// real Hermes version instead of the Electron app's own package.json version,
-// which historically drifted (stuck at 0.0.2). Falls back to app.getVersion()
-// when the source tree can't be read (e.g. a packaged build without the repo).
+// Resolve the canonical Hermes version from the build stamp rather than the
+// Electron app's own package.json version, which historically drifted (stuck
+// at 0.0.2). An unstamped legacy build falls back to app.getVersion().
 function resolveHermesVersion() {
-  try {
-    const root = resolveUpdateRoot()
-    const initPath = path.join(root, 'hermes_cli', '__init__.py')
-
-    if (fileExists(initPath)) {
-      const raw = fs.readFileSync(initPath, 'utf8')
-      const match = raw.match(/__version__\s*=\s*["']([^"']+)["']/)
-
-      if (match) {
-        return match[1]
-      }
-    }
-  } catch {
-    // Fall through to the Electron app version below.
-  }
-
-  return app.getVersion()
+  return INSTALL_STAMP?.displayVersion ?? INSTALL_STAMP?.baseVersion ?? app.getVersion()
 }
 
-// Re-resolve the live Hermes version and push it into the native About panel
-// just before showing it, so an in-place `hermes update` is reflected without
-// an app restart. macOS only — `showAboutPanel()` is a no-op elsewhere, and the
-// other platforms don't use this menu item.
+// The stamp is generated alongside the renderer, so the native About panel and
+// the renderer report the same build identity. macOS only — `showAboutPanel()`
+// is a no-op elsewhere, and the other platforms don't use this menu item.
 function showAboutPanelFresh() {
   app.setAboutPanelOptions({
     applicationName: APP_NAME,
@@ -11470,8 +11728,27 @@ function showAboutPanelFresh() {
   app.showAboutPanel()
 }
 
-ipcMain.handle('hermes:version', async () => ({
-  appVersion: resolveHermesVersion(),
+function resolveHermesVersionInfo() {
+  if (INSTALL_STAMP) {
+    return {
+      appVersion: resolveHermesVersion(),
+      baseVersion: INSTALL_STAMP.baseVersion ?? undefined,
+      distance: INSTALL_STAMP.distance ?? undefined,
+      commit: INSTALL_STAMP.commit,
+      branch: INSTALL_STAMP.branch,
+      source: INSTALL_STAMP.source ?? undefined,
+      distribution: INSTALL_STAMP.distribution ?? undefined,
+      dirty: INSTALL_STAMP.dirty
+    }
+  }
+
+  const appVersion = app.getVersion()
+
+  return { appVersion, baseVersion: appVersion }
+}
+
+ipcMain.handle('hermes:version', () => ({
+  ...resolveHermesVersionInfo(),
   electronVersion: process.versions.electron,
   nodeVersion: process.versions.node,
   platform: process.platform,
