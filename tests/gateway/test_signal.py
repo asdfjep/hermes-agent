@@ -23,8 +23,15 @@ def _reset_signal_scheduler():
 # Shared Helpers
 # ---------------------------------------------------------------------------
 
-def _make_signal_adapter(monkeypatch, account="+15551234567", **extra):
-    """Create a SignalAdapter with sensible test defaults."""
+def _make_signal_adapter(monkeypatch, account="+15551234567", transport_mode="json-rpc", **extra):
+    """Create a SignalAdapter with sensible test defaults.
+
+    ``transport_mode`` defaults to ``"json-rpc"`` so the legacy outbound
+    RPC tests (which assert ``POST /v1/rpc``) keep working without
+    operator intervention. Native-mode tests must pass
+    ``transport_mode="native"`` explicitly to verify the
+    ``/v2/send`` route (#71636 / #71884 reviewer feedback).
+    """
     monkeypatch.setenv("SIGNAL_GROUP_ALLOWED_USERS", extra.pop("group_allowed", ""))
     from gateway.platforms.signal import SignalAdapter
     config = PlatformConfig()
@@ -32,6 +39,7 @@ def _make_signal_adapter(monkeypatch, account="+15551234567", **extra):
     config.extra = {
         "http_url": "http://localhost:8080",
         "account": account,
+        "transport_mode": transport_mode,
         **extra,
     }
     return SignalAdapter(config)
@@ -80,8 +88,39 @@ class TestSignalAdapterInit:
         assert "group123" in adapter.group_allow_from
 
 
+class TestSignalReceivePolling:
+    @pytest.mark.asyncio
+    async def test_receive_loop_polls_and_dispatches_envelope(self, monkeypatch):
+        adapter = _make_signal_adapter(monkeypatch, account="+15551234567")
+        envelope = {
+            "envelope": {
+                "sourceNumber": "+15550000000",
+                "dataMessage": {"message": "hello", "timestamp": 1},
+            }
+        }
+        response = MagicMock(status_code=200)
+        response.json.return_value = [envelope]
+        calls = []
+
+        async def get(url, **kwargs):
+            calls.append((url, kwargs))
+            adapter._running = False
+            return response
+
+        adapter.client = MagicMock(get=AsyncMock(side_effect=get))
+        adapter._handle_envelope = AsyncMock()
+        adapter._running = True
+        await adapter._receive_loop()
+
+        assert calls[0][0] == "http://localhost:8080/v1/receive/%2B15551234567"
+        adapter._handle_envelope.assert_awaited_once_with(envelope)
+
+    def test_poll_interval_is_clamped_to_one_second(self, monkeypatch):
+        assert _make_signal_adapter(monkeypatch, poll_interval=0.1).poll_interval == 1.0
+        assert _make_signal_adapter(monkeypatch, poll_interval=2.5).poll_interval == 2.5
+
+
 class TestSignalConnectCleanup:
-    """Regression coverage for failed connect() cleanup."""
 
     @pytest.mark.asyncio
     async def test_releases_lock_and_closes_client_on_healthcheck_failure(self, monkeypatch):
@@ -1311,6 +1350,273 @@ class TestSignalSyncMessageHandling:
         assert "event" in captured, "Group sync-sent must reach handle_message"
         assert captured["event"].text == "ping the group"
         assert captured["event"].source.chat_id == "group:abc123=="
+
+
+# ---------------------------------------------------------------------------
+# Outbound RPC route verification (#71636 sweeper: every outbound operation
+# must hit /v1/rpc with the correct JSON-RPC method — not just receive polling)
+# ---------------------------------------------------------------------------
+
+class TestSignalOutboundRpcRoutes:
+    """Verify that every outbound operation routes through /v1/rpc with the
+    correct JSON-RPC 2.0 method name and that the HTTP POST target is the
+    documented endpoint, not a stale or invented path."""
+
+    @pytest.mark.asyncio
+    async def test_send_text_uses_send_method_on_v1_rpc(self, monkeypatch):
+        """send() must POST to /v1/rpc with method=send."""
+        adapter = _make_signal_adapter(monkeypatch)
+        adapter._stop_typing_indicator = AsyncMock()
+
+        captured = []
+
+        async def mock_post(url, **kwargs):
+            captured.append({"url": url, "payload": kwargs.get("json", {})})
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = {"result": {"timestamp": 12345}}
+            return resp
+
+        adapter.client = MagicMock(post=AsyncMock(side_effect=mock_post))
+
+        result = await adapter.send(chat_id="+155****4567", content="hello")
+
+        assert result.success is True
+        assert len(captured) == 1
+        assert captured[0]["url"] == "http://localhost:8080/v1/rpc"
+        assert captured[0]["payload"]["method"] == "send"
+        assert captured[0]["payload"]["jsonrpc"] == "2.0"
+        assert captured[0]["payload"]["params"]["message"] == "hello"
+
+    @pytest.mark.asyncio
+    async def test_send_typing_uses_sendTyping_method(self, monkeypatch):
+        """send_typing() must POST to /v1/rpc with method=sendTyping."""
+        adapter = _make_signal_adapter(monkeypatch)
+
+        captured = []
+
+        async def mock_post(url, **kwargs):
+            captured.append({"url": url, "payload": kwargs.get("json", {})})
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = {"result": True}
+            return resp
+
+        adapter.client = MagicMock(post=AsyncMock(side_effect=mock_post))
+
+        await adapter.send_typing("+155****4567")
+
+        assert len(captured) == 1
+        assert captured[0]["url"] == "http://localhost:8080/v1/rpc"
+        assert captured[0]["payload"]["method"] == "sendTyping"
+
+    @pytest.mark.asyncio
+    async def test_send_reaction_uses_sendReaction_method(self, monkeypatch):
+        """send_reaction() must POST to /v1/rpc with method=sendReaction."""
+        adapter = _make_signal_adapter(monkeypatch)
+
+        captured = []
+
+        async def mock_post(url, **kwargs):
+            captured.append({"url": url, "payload": kwargs.get("json", {})})
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = {"result": True}
+            return resp
+
+        adapter.client = MagicMock(post=AsyncMock(side_effect=mock_post))
+
+        ok = await adapter.send_reaction(
+            chat_id="+155****4567",
+            emoji="👀",
+            target_author="+155****0000",
+            target_timestamp=1712345678000,
+        )
+
+        assert ok is True
+        assert len(captured) == 1
+        assert captured[0]["url"] == "http://localhost:8080/v1/rpc"
+        assert captured[0]["payload"]["method"] == "sendReaction"
+        assert captured[0]["payload"]["params"]["emoji"] == "👀"
+        assert captured[0]["payload"]["params"]["targetAuthor"] == "+155****0000"
+        assert captured[0]["payload"]["params"]["targetTimestamp"] == 1712345678000
+
+    @pytest.mark.asyncio
+    async def test_stop_typing_uses_sendTyping_with_stop_flag(self, monkeypatch):
+        """_stop_typing_indicator() must POST to /v1/rpc with method=sendTyping
+        and params[stop]=True."""
+        adapter = _make_signal_adapter(monkeypatch)
+
+        captured = []
+
+        async def mock_post(url, **kwargs):
+            captured.append({"url": url, "payload": kwargs.get("json", {})})
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = {"result": True}
+            return resp
+
+        adapter.client = MagicMock(post=AsyncMock(side_effect=mock_post))
+
+        await adapter._stop_typing_indicator("+155****4567")
+
+        assert len(captured) == 1
+        assert captured[0]["url"] == "http://localhost:8080/v1/rpc"
+        assert captured[0]["payload"]["method"] == "sendTyping"
+        assert captured[0]["payload"]["params"]["stop"] is True
+
+    @pytest.mark.asyncio
+    async def test_send_attachment_uses_send_method_with_attachments_param(self, monkeypatch, tmp_path):
+        """_send_attachment() must POST to /v1/rpc with method=send and an
+        attachments array in params."""
+        adapter = _make_signal_adapter(monkeypatch)
+        adapter._stop_typing_indicator = AsyncMock()
+
+        captured = []
+
+        async def mock_post(url, **kwargs):
+            captured.append({"url": url, "payload": kwargs.get("json", {})})
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = {"result": {"timestamp": 12345}}
+            return resp
+
+        adapter.client = MagicMock(post=AsyncMock(side_effect=mock_post))
+
+        file_path = tmp_path / "doc.pdf"
+        file_path.write_bytes(b"%PDF" + b"\x00" * 100)
+
+        result = await adapter.send_document(
+            chat_id="+155****4567", file_path=str(file_path), caption="report"
+        )
+
+        assert result.success is True
+        # Only the send RPC should be captured (stop_typing is mocked out)
+        send_calls = [c for c in captured if c["payload"]["method"] == "send"]
+        assert len(send_calls) == 1
+        assert send_calls[0]["url"] == "http://localhost:8080/v1/rpc"
+        assert send_calls[0]["payload"]["method"] == "send"
+        assert send_calls[0]["payload"]["params"]["attachments"] == [str(file_path)]
+        assert send_calls[0]["payload"]["params"]["message"] == "report"
+
+
+# ---------------------------------------------------------------------------
+# Transport-mode routing (#71636 / #71884):
+#   - ``MODE=native``  docker image → outbound ``POST /v2/send``,
+#     inbound ``GET /v1/receive/{number}`` polling.
+#   - ``MODE=json-rpc`` docker image → outbound ``POST /v1/rpc`` JSON-RPC,
+#     inbound over a WebSocket channel that this adapter does not yet speak.
+# The adapter picks the route automatically during ``connect()`` via
+# ``_detect_transport_mode()`` and the operator can lock the choice with
+# ``extra.transport_mode`` in config.yaml.
+# ---------------------------------------------------------------------------
+
+
+class TestSignalTransportModeDetection:
+    """Cover the mode-probe branches in ``_detect_transport_mode``."""
+
+    @pytest.mark.asyncio
+    async def test_native_mode_uses_v2_send(self, monkeypatch):
+        """``transport_mode="native"`` pins outbound to ``/v2/send``."""
+        adapter = _make_signal_adapter(monkeypatch, transport_mode="native")
+        adapter._stop_typing_indicator = AsyncMock()
+
+        captured = []
+
+        async def mock_post(url, **kwargs):
+            captured.append({"url": url, "payload": kwargs.get("json", {})})
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = {"result": {"timestamp": 12345}}
+            return resp
+
+        adapter.client = MagicMock(post=AsyncMock(side_effect=mock_post))
+
+        result = await adapter.send(chat_id="+155****4567", content="hi")
+
+        assert result.success is True
+        assert len(captured) == 1
+        assert captured[0]["url"] == "http://localhost:8080/v2/send", (
+            f"native mode should post to /v2/send, got {captured[0]['url']!r}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_detect_mode_native_when_receive_endpoint_returns_200(self, monkeypatch):
+        """``GET /v1/receive/{number}`` returning 200 ⇒ native mode."""
+        adapter = _make_signal_adapter(monkeypatch, transport_mode="auto")
+
+        async def fake_get(url, **kwargs):
+            resp = MagicMock()
+            if url.endswith("/v1/about"):
+                resp.status_code = 200
+            elif "/v1/receive/" in url:
+                resp.status_code = 200
+            else:
+                resp.status_code = 404
+            return resp
+
+        adapter.client = AsyncMock(get=fake_get)
+        mode, path = await adapter._detect_transport_mode()
+
+        assert mode == "native"
+        assert path == "/v2/send"
+
+    @pytest.mark.asyncio
+    async def test_detect_mode_jsonrpc_when_receive_endpoint_returns_404(self, monkeypatch):
+        """``GET /v1/receive/{number}`` returning 404 ⇒ json-rpc mode
+        (the receive endpoint is gated by the WebSocket subscribeReceive
+        channel in json-rpc deployments)."""
+        adapter = _make_signal_adapter(monkeypatch, transport_mode="auto")
+
+        async def fake_get(url, **kwargs):
+            resp = MagicMock()
+            if url.endswith("/v1/about"):
+                resp.status_code = 200
+            elif "/v1/receive/" in url:
+                resp.status_code = 404
+            else:
+                resp.status_code = 404
+            return resp
+
+        adapter.client = AsyncMock(get=fake_get)
+        mode, path = await adapter._detect_transport_mode()
+
+        assert mode == "json-rpc"
+        assert path == "/v1/rpc"
+
+    @pytest.mark.asyncio
+    async def test_detect_mode_explicit_native_override(self, monkeypatch):
+        """Config ``transport_mode="native"`` skips the probe entirely."""
+        adapter = _make_signal_adapter(monkeypatch, transport_mode="native")
+        # Even with a client that would otherwise time out, the override wins.
+        adapter.client = MagicMock(get=AsyncMock(side_effect=AssertionError("probe should not run")))
+        mode, path = await adapter._detect_transport_mode()
+        assert mode == "native"
+        assert path == "/v2/send"
+
+    @pytest.mark.asyncio
+    async def test_detect_mode_falls_back_to_native_on_probe_failure(self, monkeypatch):
+        """When both /v1/about and /v1/receive fail (timeout, refused),
+        fall back to native (the docker-compose default) and log a
+        warning. The adapter will still attempt the native routes
+        (``/v2/send`` outbound + ``/v1/receive/{number}`` inbound polling)
+        so an operator on the most common deployment gets the right
+        behaviour without configuration (#71636)."""
+        adapter = _make_signal_adapter(monkeypatch, transport_mode="auto")
+
+        async def fake_get(url, **kwargs):
+            raise RuntimeError("connection refused")
+
+        adapter.client = AsyncMock(get=fake_get)
+        mode, path = await adapter._detect_transport_mode()
+        assert mode == "native"
+        assert path == "/v2/send"
 
 
 class TestRecentSentTimestampRing:
