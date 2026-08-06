@@ -921,6 +921,7 @@ class Task:
     claim_expires: Optional[int]
     tenant: Optional[str]
     branch_name: Optional[str] = None
+    workspace_replacement_reason: Optional[str] = None
     project_id: Optional[str] = None
     result: Optional[str] = None
     idempotency_key: Optional[str] = None
@@ -1020,6 +1021,12 @@ class Task:
             workspace_kind=row["workspace_kind"],
             workspace_path=row["workspace_path"],
             branch_name=row["branch_name"] if "branch_name" in keys else None,
+            workspace_replacement_reason=(
+                row["workspace_replacement_reason"]
+                if "workspace_replacement_reason" in keys
+                and row["workspace_replacement_reason"]
+                else None
+            ),
             project_id=row["project_id"] if "project_id" in keys else None,
             claim_lock=row["claim_lock"],
             claim_expires=row["claim_expires"],
@@ -1196,6 +1203,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     workspace_kind       TEXT NOT NULL DEFAULT 'scratch',
     workspace_path       TEXT,
     branch_name          TEXT,
+    -- Required audit reason when a task/repository already owns a different
+    -- active worktree and creation is intentionally replacing it.
+    workspace_replacement_reason TEXT,
     -- Optional link to a first-class Project (hermes_cli/projects_db). When set,
     -- the task's worktree is anchored under the project's primary repo with a
     -- deterministic branch name instead of a random wt/<task-id> fallback.
@@ -2175,6 +2185,37 @@ def connect(
         path = kanban_db_path(board=board)
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    requested_board = _normalize_board_slug(board)
+    if requested_board is None:
+        resolved_path = path.expanduser().resolve(strict=False)
+        default_path = (kanban_home() / "kanban.db").resolve(strict=False)
+        if resolved_path == default_path:
+            requested_board = DEFAULT_BOARD
+        else:
+            matches = [
+                str(item["slug"])
+                for item in list_boards()
+                if str(item["slug"]) != DEFAULT_BOARD
+                and (board_dir(str(item["slug"])) / "kanban.db").resolve(
+                    strict=False
+                ) == resolved_path
+            ]
+            requested_board = matches[0] if len(matches) == 1 else get_current_board()
+
+    def _stamp_board_identity(conn: sqlite3.Connection) -> sqlite3.Connection:
+        # HERMES_KANBAN_DB can pin multiple logical boards to the same path,
+        # so reverse-mapping a connection path is not a reliable identity.
+        conn.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS hermes_connection_context "
+            "(board_id TEXT NOT NULL)"
+        )
+        conn.execute("DELETE FROM temp.hermes_connection_context")
+        conn.execute(
+            "INSERT INTO temp.hermes_connection_context (board_id) VALUES (?)",
+            (requested_board,),
+        )
+        return conn
+
     # Fast path: once THIS process has initialized this path, the expensive
     # first-open work (header validation, integrity probe, schema + additive
     # migrations) is already done and cached in _INITIALIZED_PATHS. Acquiring
@@ -2201,7 +2242,7 @@ def connect(
         except Exception:
             conn.close()
             raise
-        return conn
+        return _stamp_board_identity(conn)
 
     with _cross_process_init_lock(path):
         # Read-only file/sidecar preflight (port of kilocode#12508) —
@@ -2255,7 +2296,7 @@ def connect(
         except Exception:
             conn.close()
             raise
-    return conn
+    return _stamp_board_identity(conn)
 
 
 @contextlib.contextmanager
@@ -2335,6 +2376,13 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         _add_column_if_missing(conn, "tasks", "result", "result TEXT")
     if "branch_name" not in cols:
         _add_column_if_missing(conn, "tasks", "branch_name", "branch_name TEXT")
+    if "workspace_replacement_reason" not in cols:
+        _add_column_if_missing(
+            conn,
+            "tasks",
+            "workspace_replacement_reason",
+            "workspace_replacement_reason TEXT",
+        )
     if "project_id" not in cols:
         _add_column_if_missing(conn, "tasks", "project_id", "project_id TEXT")
     if "idempotency_key" not in cols:
@@ -2888,6 +2936,7 @@ def create_task(
     workspace_kind: str = "scratch",
     workspace_path: Optional[str] = None,
     branch_name: Optional[str] = None,
+    workspace_replacement_reason: Optional[str] = None,
     tenant: Optional[str] = None,
     priority: int = 0,
     parents: Iterable[str] = (),
@@ -2965,6 +3014,14 @@ def create_task(
         )
     if branch_name is not None:
         branch_name = str(branch_name).strip() or None
+    if workspace_replacement_reason is not None:
+        workspace_replacement_reason = (
+            str(workspace_replacement_reason).strip() or None
+        )
+    if workspace_replacement_reason and workspace_kind != "worktree":
+        raise ValueError(
+            "workspace_replacement_reason is only valid for worktree workspaces"
+        )
     if branch_name and workspace_kind != "worktree":
         raise ValueError("branch_name is only valid for worktree workspaces")
 
@@ -3213,12 +3270,13 @@ def create_task(
                     INSERT INTO tasks (
                         id, title, body, assignee, status, priority,
                         created_by, created_at, workspace_kind, workspace_path,
-                        branch_name, project_id, tenant, idempotency_key,
+                        branch_name, workspace_replacement_reason,
+                        project_id, tenant, idempotency_key,
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
                         goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3232,6 +3290,7 @@ def create_task(
                         workspace_kind,
                         workspace_path,
                         branch_name,
+                        workspace_replacement_reason,
                         project_id,
                         tenant,
                         idempotency_key,
@@ -3263,6 +3322,7 @@ def create_task(
                         "workspace_kind": workspace_kind,
                         "workspace_path": workspace_path,
                         "branch_name": branch_name,
+                        "workspace_replacement_reason": workspace_replacement_reason,
                         "project_id": project_id,
                         "skills": list(skills_list) if skills_list else None,
                         "goal_mode": bool(goal_mode) or None,
@@ -4900,6 +4960,37 @@ def complete_task(
     else:
         verified_cards = []
 
+    # Worktree lifecycle gate. A task that owns registry worktrees cannot
+    # become terminal until the caller classifies each workspace explicitly.
+    # Legacy/unregistered worktree tasks remain compatible (no owned rows =
+    # no gate), while every newly materialized worktree is registered by
+    # ``_ensure_registered_git_worktree`` above.
+    _terminal_task = get_task(conn, task_id)
+    _terminal_plans = []
+    if (
+        _terminal_task is not None
+        and _terminal_task.status in {"running", "ready", "blocked"}
+        and _terminal_task.workspace_kind == "worktree"
+    ):
+        from hermes_cli import kanban_workspaces as _workspaces
+
+        _terminal_plans = _workspaces.prepare_terminal_disposition(
+            task_id=task_id,
+            board_id=_board_for_connection(conn),
+            disposition=(
+                metadata.get("workspace_disposition")
+                if isinstance(metadata, dict)
+                else None
+            ),
+            pr_numbers=(
+                metadata.get("workspace_pr_numbers")
+                if isinstance(metadata, dict)
+                else None
+            ),
+        )
+        if _terminal_plans:
+            _workspaces.attach_registry(conn)
+
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
     )
@@ -4941,6 +5032,12 @@ def complete_task(
             )
         if cur.rowcount != 1:
             return False
+        if _terminal_plans:
+            from hermes_cli import kanban_workspaces as _workspaces
+
+            _workspaces.apply_terminal_disposition_in_transaction(
+                conn, _terminal_plans
+            )
         if isinstance(metadata, dict):
             _persist_scratch_completion_artifacts(conn, task_id, metadata)
             for stored_path in metadata.pop("_staged_artifacts", []):
@@ -6288,7 +6385,51 @@ def decompose_triage_task(
     return child_ids
 
 
-def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def _board_for_connection(conn: sqlite3.Connection) -> str:
+    """Resolve the board identity from the exact SQLite connection in use."""
+    try:
+        row = conn.execute(
+            "SELECT board_id FROM temp.hermes_connection_context"
+        ).fetchone()
+    except sqlite3.Error:
+        row = None
+    if row is not None:
+        board_id = _normalize_board_slug(str(row["board_id"]))
+        if board_id:
+            return board_id
+    main_path = ""
+    for row in conn.execute("PRAGMA database_list").fetchall():
+        if str(row[1]) == "main":
+            main_path = str(row[2] or "")
+            break
+    if not main_path:
+        raise RuntimeError("cannot resolve Kanban board from an in-memory connection")
+    resolved = Path(main_path).expanduser().resolve(strict=False)
+    for board in list_boards():
+        slug = str(board["slug"])
+        if kanban_db_path(slug).resolve(strict=False) == resolved:
+            return slug
+    raise RuntimeError(f"cannot resolve Kanban board for database {resolved}")
+
+
+def archive_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    workspace_disposition: object = None,
+) -> bool:
+    task = get_task(conn, task_id)
+    terminal_plans = []
+    if task is not None and task.status != "archived" and task.workspace_kind == "worktree":
+        from hermes_cli import kanban_workspaces as _workspaces
+
+        terminal_plans = _workspaces.prepare_terminal_disposition(
+            task_id=task_id,
+            board_id=_board_for_connection(conn),
+            disposition=workspace_disposition,
+        )
+        if terminal_plans:
+            _workspaces.attach_registry(conn)
     with write_txn(conn):
         cur = conn.execute(
             "UPDATE tasks SET status = 'archived', "
@@ -6298,6 +6439,12 @@ def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
+        if terminal_plans:
+            from hermes_cli import kanban_workspaces as _workspaces
+
+            _workspaces.apply_terminal_disposition_in_transaction(
+                conn, terminal_plans
+            )
         # If archive happened while a run was still in flight (e.g. user
         # archived a running task from the dashboard), close that run with
         # outcome='reclaimed' so attempt history isn't orphaned.
@@ -6485,6 +6632,41 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
+def _primary_worktree_for_checkout(path: Path) -> Optional[Path]:
+    """Resolve a checkout's primary worktree from Git's shared metadata.
+
+    Filesystem ancestry cannot identify the owner of a linked checkout placed
+    outside the primary repository hierarchy. ``git worktree list`` is rooted
+    in the common Git directory and reports the primary checkout first, so it
+    provides the same identity from any linked checkout.
+    """
+    common_dir = _git_common_dir(path)
+    if common_dir is None:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    for line in (result.stdout or "").splitlines():
+        if not line.startswith("worktree "):
+            continue
+        primary = Path(line.removeprefix("worktree ")).resolve(strict=False)
+        if _git_common_dir(primary) == common_dir:
+            return primary
+        return None
+    return None
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
@@ -6513,6 +6695,91 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
         raise RuntimeError(
             f"git worktree add failed for {target} on branch {branch_name}: {stderr}"
         )
+
+
+def _ensure_registered_git_worktree(
+    task: Task,
+    repo_root: Path,
+    target: Path,
+    branch_name: str,
+    *,
+    board: Optional[str] = None,
+) -> Path:
+    """Reserve lifecycle ownership, materialize, then verify one worktree.
+
+    The existing branch/anchor/materialization behavior stays in
+    ``_ensure_git_worktree``.  This wrapper adds the lifecycle contract around
+    that seam: the registry reservation commits before ``git worktree add`` and
+    is finalized only after Git reports a usable checkout.
+    """
+    from hermes_cli import kanban_workspaces as workspaces
+
+    board_id = board or get_current_board()
+    pending_error: Optional[Exception] = None
+    for _attempt in range(2):
+        reservation = workspaces.reserve_workspace(
+            repo_path=repo_root,
+            workspace_path=target,
+            task_id=task.id,
+            board_id=board_id,
+            owner_profile=task.assignee,
+            branch=branch_name,
+            replacement_reason=getattr(task, "workspace_replacement_reason", None),
+        )
+        reserved_target = Path(reservation.workspace_path)
+
+        # An active checkout still passes through the existing materialization
+        # policy seam. This intentionally leaves branch realignment policy to
+        # _ensure_git_worktree (and compatible fixes such as PR #71978) while
+        # lifecycle ownership remains wrapped around it.
+        if reservation.owns_materialization or reservation.status == "active":
+            try:
+                if reservation.owns_materialization:
+                    workspaces.renew_reservation(
+                        reservation.workspace_id,
+                        reservation.reservation_token,
+                    )
+                _ensure_git_worktree(repo_root, reserved_target, branch_name)
+                workspaces.verify_workspace(
+                    reservation.workspace_id,
+                    reserved_target,
+                    reservation_token=reservation.reservation_token,
+                )
+            except Exception:
+                if reservation.owns_materialization:
+                    workspaces.mark_creation_failed(
+                        reservation.workspace_id,
+                        reservation.reservation_token,
+                    )
+                raise
+            return reserved_target
+
+        # Another process owns this still-reserved row. Never run a second
+        # materialization attempt and never infer completion from Git metadata:
+        # HEAD/branch can become visible before `git worktree add` exits. Wait
+        # for the owner to publish active or creation_failed explicitly.
+        deadline = time.monotonic() + workspaces.RESERVATION_LEASE_SECONDS + 1
+        while True:
+            try:
+                workspaces.verify_workspace(
+                    reservation.workspace_id, reserved_target
+                )
+                return reserved_target
+            except workspaces.WorkspaceReservationPending as exc:
+                pending_error = exc
+            except RuntimeError:
+                current = workspaces.get_workspace_record(reservation.workspace_id)
+                if current.status == "creation_failed":
+                    break
+                raise
+            current = workspaces.get_workspace_record(reservation.workspace_id)
+            if current.status == "creation_failed" or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+
+    raise RuntimeError(
+        f"timed out waiting for compatible workspace reservation at {target}"
+    ) from pending_error
 
 
 def _resolve_worktree_workspace(
@@ -6555,7 +6822,9 @@ def _resolve_worktree_workspace(
                 f"{board_slug!r} default_workdir {board_default!r} is not inside a git repo"
             )
         target = repo_root / ".worktrees" / task.id
-        _ensure_git_worktree(repo_root, target, branch_name)
+        target = _ensure_registered_git_worktree(
+            task, repo_root, target, branch_name, board=board_slug
+        )
         return target, branch_name
 
     requested = Path(task.workspace_path).expanduser()
@@ -6569,29 +6838,84 @@ def _resolve_worktree_workspace(
     if requested.exists() and _is_linked_worktree_checkout(requested):
         actual_branch = _git_current_branch(requested)
         if actual_branch == branch_name:
-            return requested_resolved, actual_branch
-        # The requested path is an existing checkout of a DIFFERENT
-        # task's branch. Decompose children inherit the root's
-        # workspace_path verbatim, so siblings all point here; reusing
-        # the checkout as-is would run this task on the other task's
-        # branch — silent cross-task provenance corruption, and unsafe
-        # when siblings run concurrently. Fall back to a fresh worktree
-        # of our own under the same repo.
+            matched_branch = actual_branch or branch_name
+            existing_root = _primary_worktree_for_checkout(requested)
+            if existing_root is None:
+                raise ValueError(
+                    f"task {task.id} worktree path {task.workspace_path!r} is linked "
+                    "but its primary repository cannot be resolved for lifecycle ownership"
+                )
+            registered = _ensure_registered_git_worktree(
+                task,
+                existing_root,
+                requested_resolved,
+                matched_branch,
+                board=board,
+            )
+            return registered.resolve(strict=False), matched_branch
+
+        # A path already owned by this exact task is a concrete lifecycle
+        # target, even when it is not named <repo>/.worktrees/<task-id>. Route
+        # it through the materialization policy seam rather than rejecting its
+        # current branch here; branch realignment policy composes at that seam.
+        from hermes_cli import kanban_workspaces as _workspaces
+
+        registered_paths = {
+            Path(record.workspace_path).resolve(strict=False)
+            for record in _workspaces.list_workspace_records(
+                task_id=task.id,
+                board_id=board or get_current_board(),
+            )
+            if record.status != "creation_failed"
+        }
+        if requested_resolved in registered_paths:
+            registered_root = _primary_worktree_for_checkout(requested)
+            if registered_root is None:
+                raise ValueError(
+                    f"task {task.id} registered worktree {requested_resolved} has no "
+                    "resolvable primary repository"
+                )
+            registered = _ensure_registered_git_worktree(
+                task,
+                registered_root,
+                requested_resolved,
+                branch_name,
+                board=board,
+            )
+            return registered.resolve(strict=False), branch_name
+
+        # A checkout owned by the surrounding repository is a concrete target.
+        # Route siblings to their canonical target, but let an exact target pass
+        # through the materialization policy seam so branch realignment remains
+        # composable with PR #71978 rather than being rejected beforehand.
         fallback_root = _repo_root_for_worktree_target(requested.parent)
-        if fallback_root is not None:
+        requested_common = _git_common_dir(requested)
+        if (
+            fallback_root is not None
+            and _git_common_dir(fallback_root) == requested_common
+        ):
             fallback = fallback_root / ".worktrees" / task.id
-            if fallback.resolve(strict=False) != requested_resolved:
-                _ensure_git_worktree(fallback_root, fallback, branch_name)
-                return fallback.resolve(strict=False), branch_name
-        # No repo to anchor a fallback on (or the occupied path IS this
-        # task's own canonical worktree): keep the legacy reuse rather
-        # than failing dispatch.
-        return requested_resolved, actual_branch or branch_name
+            fallback = _ensure_registered_git_worktree(
+                task, fallback_root, fallback, branch_name, board=board
+            )
+            return fallback.resolve(strict=False), branch_name
+
+        # A linked checkout not owned by a surrounding checkout is itself the
+        # explicit linked-root anchor (PR #70585 semantics). Materialize below
+        # that exact anchor; lifecycle canonicalizes ownership to the primary
+        # repository through Git common-dir/worktree metadata.
+        linked_target = requested_resolved / ".worktrees" / task.id
+        linked_target = _ensure_registered_git_worktree(
+            task, requested_resolved, linked_target, branch_name, board=board
+        )
+        return linked_target.resolve(strict=False), branch_name
 
     repo_root = _git_toplevel(requested)
     if repo_root is not None and requested_resolved == repo_root:
         target = repo_root / ".worktrees" / task.id
-        _ensure_git_worktree(repo_root, target, branch_name)
+        target = _ensure_registered_git_worktree(
+            task, repo_root, target, branch_name, board=board
+        )
         return target, branch_name
 
     repo_root = _repo_root_for_worktree_target(requested.parent)
@@ -6600,7 +6924,9 @@ def _resolve_worktree_workspace(
             f"task {task.id} worktree path {task.workspace_path!r} is not inside a git repo "
             "and does not point at a git repo root"
         )
-    _ensure_git_worktree(repo_root, requested, branch_name)
+    requested = _ensure_registered_git_worktree(
+        task, repo_root, requested, branch_name, board=board
+    )
     return requested, branch_name
 
 
@@ -6619,13 +6945,16 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
       compute the absolute path themselves.
     - ``worktree``: a real linked git worktree. If ``workspace_path`` names
       a repo root, Hermes treats it as an anchor and materializes a linked
-      worktree at ``<repo>/.worktrees/<task-id>``. If ``workspace_path`` names
-      a concrete target path, Hermes creates/reuses that linked worktree. With
-      no ``workspace_path``, Hermes anchors on the board's ``default_workdir``
-      and materializes ``<repo>/.worktrees/<task-id>`` per task; if no
-      ``default_workdir`` is configured it raises rather than guessing from the
-      dispatcher's CWD. When ``branch_name`` is empty, Hermes uses
-      ``wt/<task-id>``.
+      worktree at ``<repo>/.worktrees/<task-id>``. Existing linked checkouts are
+      identified through Git common-dir/worktree metadata: exact same-branch
+      targets are reused even outside the primary repo hierarchy, while a
+      standalone wrong-branch linked checkout acts as a linked-root anchor.
+      Exact registered targets pass through ``_ensure_git_worktree`` so branch
+      policy remains composable at that seam. With no ``workspace_path``, Hermes
+      anchors on the board's ``default_workdir`` and materializes
+      ``<repo>/.worktrees/<task-id>`` per task; if no ``default_workdir`` is
+      configured it raises rather than guessing from the dispatcher's CWD. When
+      ``branch_name`` is empty, Hermes uses ``wt/<task-id>``.
 
     Persist the resolved path back to the task row via ``set_workspace_path``
     so subsequent runs reuse the same directory.
