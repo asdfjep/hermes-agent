@@ -8811,7 +8811,10 @@ class TelegramAdapter(BasePlatformAdapter):
         event.text = self._clean_bot_trigger_text(event.text)
         await self._cache_replied_media(msg, event)
         event = self._apply_telegram_group_observe_attribution(event)
-        self._enqueue_text_event(event)
+        if self._is_supervisor_gate_event(event):
+            await self._dispatch_supervisor_gate_event(event)
+        else:
+            self._enqueue_text_event(event)
 
     async def _handle_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming command messages."""
@@ -8913,6 +8916,27 @@ class TelegramAdapter(BasePlatformAdapter):
             thread_sessions_per_user=self.config.extra.get("thread_sessions_per_user", False),
             profile=event.source.profile,
         )
+
+    @staticmethod
+    def _is_supervisor_gate_event(event: MessageEvent) -> bool:
+        from gateway.kanban_proactive_supervisor import is_supervisor_gate_reply
+
+        return is_supervisor_gate_reply(
+            event.reply_to_text,
+            reply_to_is_own_message=event.reply_to_is_own_message,
+        )
+
+    async def _dispatch_supervisor_gate_event(self, event: MessageEvent) -> None:
+        """Dispatch a gate reply without allowing batching to erase its identity."""
+        key = self._text_batch_key(event)
+        prior_task = self._pending_text_batch_tasks.pop(key, None)
+        pending = self._pending_text_batches.pop(key, None)
+        if prior_task and not prior_task.done():
+            prior_task.cancel()
+            await asyncio.gather(prior_task, return_exceptions=True)
+        if pending is not None:
+            await self.handle_message(pending)
+        await self.handle_message(event)
 
     def _enqueue_text_event(self, event: MessageEvent) -> None:
         """Buffer a text event and reset the flush timer.
@@ -9749,18 +9773,42 @@ class TelegramAdapter(BasePlatformAdapter):
         # / caption when no native quote is present.
         reply_to_id = None
         reply_to_text = None
+        reply_to_is_own_message = False
         if message.reply_to_message:
             reply_to_id = str(message.reply_to_message.message_id)
+            replied_user = getattr(message.reply_to_message, "from_user", None)
+            replied_user_id = getattr(replied_user, "id", None)
+            current_bot_id = getattr(getattr(self, "_bot", None), "id", None)
+            reply_to_is_own_message = bool(
+                replied_user_id is not None
+                and current_bot_id is not None
+                and str(replied_user_id) == str(current_bot_id)
+            )
             quote = getattr(message, "quote", None)
             quote_text = getattr(quote, "text", None) if quote is not None else None
+            full_reply_text = (
+                message.reply_to_message.text
+                or message.reply_to_message.caption
+                or None
+            )
             if quote_text:
                 reply_to_text = quote_text
-            else:
-                reply_to_text = (
-                    message.reply_to_message.text
-                    or message.reply_to_message.caption
-                    or None
+                # Partial quotes are the right general context behavior, but
+                # the supervisor token is an authenticated control-plane
+                # capability. Preserve the full bot-authored prompt when the
+                # selected quote omits that token so the decision cannot fall
+                # through into an ordinary agent turn.
+                from gateway.kanban_proactive_supervisor import (
+                    is_supervisor_gate_reply,
                 )
+
+                if is_supervisor_gate_reply(
+                    full_reply_text,
+                    reply_to_is_own_message=reply_to_is_own_message,
+                ):
+                    reply_to_text = full_reply_text
+            else:
+                reply_to_text = full_reply_text
                 if not reply_to_text:
                     # Prefer Telegram's native rich-message echo when present;
                     # keep the local send-time index only as a fallback for
@@ -9793,6 +9841,7 @@ class TelegramAdapter(BasePlatformAdapter):
             platform_update_id=update_id,
             reply_to_message_id=reply_to_id,
             reply_to_text=reply_to_text,
+            reply_to_is_own_message=reply_to_is_own_message,
             auto_skill=topic_skill,
             channel_prompt=_channel_prompt,
             timestamp=message.date,
