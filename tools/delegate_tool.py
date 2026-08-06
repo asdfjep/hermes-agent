@@ -1534,6 +1534,7 @@ def _build_child_agent(
             thinking_callback=child_thinking_cb,
             session_db=getattr(parent_agent, "_session_db", None),
             parent_session_id=getattr(parent_agent, "session_id", None),
+            profile_home=getattr(parent_agent, "profile_home", None),
             providers_allowed=child_providers_allowed,
             providers_ignored=child_providers_ignored,
             providers_order=child_providers_order,
