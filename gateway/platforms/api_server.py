@@ -2530,6 +2530,7 @@ class APIServerAdapter(BasePlatformAdapter):
         tool_progress_callback=None,
         tool_start_callback=None,
         tool_complete_callback=None,
+        interim_assistant_callback=None,
         gateway_session_key: Optional[str] = None,
         requested_model: Optional[str] = None,
         requested_provider: Optional[str] = None,
@@ -2831,6 +2832,7 @@ class APIServerAdapter(BasePlatformAdapter):
             "tool_progress_callback": tool_progress_callback,
             "tool_start_callback": tool_start_callback,
             "tool_complete_callback": tool_complete_callback,
+            "interim_assistant_callback": interim_assistant_callback,
             "session_db": self._ensure_session_db(),
             "fallback_model": fallback_model,
             "reasoning_config": reasoning_config,
@@ -3737,6 +3739,19 @@ class APIServerAdapter(BasePlatformAdapter):
                 event_name = event_type.replace("tool.", "tool.")
                 _enqueue(event_name, {"message_id": message_id, "tool_name": tool_name, "preview": preview, "args": args})
 
+        def _commentary(text: str, *, already_streamed: bool = False) -> None:
+            # Codex ``phase="commentary"`` preambles are user-facing progress
+            # narration (#67580). Surface them as a distinct, typed interim
+            # event so clients can show them without them ever being
+            # concatenated into the final answer. ``already_streamed`` means
+            # the text already went out through the assistant.delta channel —
+            # skip it to avoid a duplicate. Analysis / reasoning never reaches
+            # this callback (it stays on the reasoning path), so no CoT leaks.
+            if already_streamed:
+                return
+            if isinstance(text, str) and text.strip():
+                _enqueue("assistant.commentary", {"message_id": message_id, "content": text})
+
         async def _run_and_signal() -> None:
             try:
                 await queue.put(_event_payload("run.started", {
@@ -3752,6 +3767,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     session_id=session_id,
                     stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress,
+                    interim_assistant_callback=_commentary,
                     gateway_session_key=gateway_session_key,
                     route=route,
                     session_model=session_model,
@@ -4642,6 +4658,47 @@ class APIServerAdapter(BasePlatformAdapter):
                     "logprobs": [],
                 })
 
+            async def _emit_commentary(text: str) -> None:
+                """Emit Codex ``phase="commentary"`` progress as a distinct
+                assistant message output item (#67580).
+
+                Kept as its own ``message`` item, separate from the final
+                answer item — it does not feed ``final_text_parts`` so it is
+                never concatenated into final content. The ``phase`` marker
+                lets clients render it as interim progress and skip it when
+                assembling the final answer. Analysis / reasoning never
+                reaches this path (no CoT leak).
+                """
+                nonlocal output_index
+                item_id = f"msg_{uuid.uuid4().hex[:24]}"
+                idx = output_index
+                output_index += 1
+                content = [{"type": "output_text", "text": text}]
+                item = {
+                    "id": item_id,
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "phase": "commentary",
+                    "content": content,
+                }
+                emitted_items.append({
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "commentary",
+                    "content": content,
+                })
+                await _write_event("response.output_item.added", {
+                    "type": "response.output_item.added",
+                    "output_index": idx,
+                    "item": item,
+                })
+                await _write_event("response.output_item.done", {
+                    "type": "response.output_item.done",
+                    "output_index": idx,
+                    "item": item,
+                })
+
             async def _emit_tool_started(payload: Dict[str, Any]) -> str:
                 """Emit response.output_item.added for a function_call.
 
@@ -4768,6 +4825,8 @@ class APIServerAdapter(BasePlatformAdapter):
                         await _emit_tool_started(payload)
                     elif tag == "__tool_completed__":
                         await _emit_tool_completed(payload)
+                    elif tag == "__commentary__":
+                        await _emit_commentary(payload["text"])
                 elif isinstance(it, str):
                     # Batch text deltas — append to buffer, flush on timer
                     _batch_buf.append(it)
@@ -5213,6 +5272,19 @@ class APIServerAdapter(BasePlatformAdapter):
                     "result": function_result,
                 }))
 
+            def _on_commentary(text, *, already_streamed: bool = False):
+                # Codex ``phase="commentary"`` progress preambles (#67580).
+                # Surface them as a distinct assistant message output item so
+                # Responses clients can render live progress — never merged
+                # into the final answer. ``already_streamed=True`` means the
+                # text already went out via output_text.delta, so skip it to
+                # avoid a duplicate. Analysis / reasoning never reaches this
+                # callback (it stays on the reasoning path), so no CoT leaks.
+                if already_streamed:
+                    return
+                if isinstance(text, str) and text.strip():
+                    _stream_q.put(("__commentary__", {"text": text}))
+
             agent_ref = [None]
             agent_task = asyncio.ensure_future(self._run_agent(
                 user_message=user_message,
@@ -5223,6 +5295,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 tool_progress_callback=_on_tool_progress,
                 tool_start_callback=_on_tool_start,
                 tool_complete_callback=_on_tool_complete,
+                interim_assistant_callback=_on_commentary,
                 agent_ref=agent_ref,
                 gateway_session_key=gateway_session_key,
                 **agent_overrides,
@@ -5964,6 +6037,7 @@ class APIServerAdapter(BasePlatformAdapter):
         tool_progress_callback=None,
         tool_start_callback=None,
         tool_complete_callback=None,
+        interim_assistant_callback=None,
         agent_ref: Optional[list] = None,
         gateway_session_key: Optional[str] = None,
         requested_model: Optional[str] = None,
@@ -6024,6 +6098,7 @@ class APIServerAdapter(BasePlatformAdapter):
                         tool_progress_callback=tool_progress_callback,
                         tool_start_callback=tool_start_callback,
                         tool_complete_callback=tool_complete_callback,
+                        interim_assistant_callback=interim_assistant_callback,
                         gateway_session_key=gateway_session_key,
                         requested_model=requested_model,
                         requested_provider=requested_provider,
