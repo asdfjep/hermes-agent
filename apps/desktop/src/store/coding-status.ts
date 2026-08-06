@@ -1,6 +1,7 @@
 import { atom, computed, type ReadableAtom } from 'nanostores'
 
 import type { HermesGitWorktree, HermesRepoStatus } from '@/global'
+import { desktopFsCacheKey } from '@/lib/desktop-fs'
 import { desktopGit } from '@/lib/desktop-git'
 
 import {
@@ -11,7 +12,7 @@ import {
   ALL_PROJECTS,
   projectRootCwd
 } from './projects'
-import { $busy, $currentCwd, $selectedStoredSessionId } from './session'
+import { $busy, $connection, $currentCwd, $selectedStoredSessionId } from './session'
 import { $focusedRuntimeId, $sessionStates } from './session-states'
 import { $workspaceChangeTick } from './workspace-events'
 
@@ -27,7 +28,18 @@ import { $workspaceChangeTick } from './workspace-events'
 
 const REPO_STATUS_REFRESH_DEBOUNCE_MS = 100
 
-const normalizeCwd = (cwd?: null | string): null | string => cwd?.trim() || null
+// The same repo can arrive with or without a trailing slash (`/repo` vs
+// `/repo/`). Strip it so both share one cache entry — two keys for one repo
+// would split the rail's truth and double every probe.
+function normalizeCwd(cwd?: null | string): null | string {
+  const trimmed = cwd?.trim()
+
+  if (!trimmed) {
+    return null
+  }
+
+  return trimmed.replace(/[/\\]+$/, '') || trimmed
+}
 
 const EMPTY_WORKTREES: HermesGitWorktree[] = []
 
@@ -133,7 +145,7 @@ export type RepoChangeKind = 'added' | 'conflicted' | 'modified'
 // appear — the file is gone from disk, so there's no tree row to tint.
 export const $repoChangeByPath = computed([$repoStatus, $currentCwd], (status, cwd) => {
   const map = new Map<string, RepoChangeKind>()
-  const root = (cwd || '').replace(/[/\\]+$/, '')
+  const root = normalizeCwd(cwd)
 
   if (!status || !root) {
     return map
@@ -231,6 +243,33 @@ let repoStatusRefreshTimer: ReturnType<typeof setTimeout> | null = null
 const scheduledCwds = new Set<string>()
 let scheduledAllTargets = false
 
+// Git truth is local to ONE filesystem backend: the same path can be served by
+// another profile or a remote gateway, and that backend's status must not leak
+// through the shared rail. Entries and in-flight probes are bound to the
+// backend identity that produced them (the filesystem cache key). When the
+// identity moves, every cached entry is foreign — wipe synchronously so no
+// rail can paint the old backend's status during the refresh gap.
+let repoStatusBackendKey = desktopFsCacheKey()
+
+/** Drop every entry + in-flight result when the filesystem backend changed. */
+function bindRepoStatusBackend(): boolean {
+  const key = desktopFsCacheKey()
+
+  if (key === repoStatusBackendKey) {
+    return false
+  }
+
+  repoStatusBackendKey = key
+  pendingByCwd.clear()
+  // Clearing the seqs invalidates in-flight probes: their results belong to
+  // the old backend and must never land in the new one's entries.
+  seqByCwd.clear()
+  $repoStatusByCwd.set({})
+  $repoWorktreesByCwd.set({})
+
+  return true
+}
+
 // A result only lands while it is still the newest request for ITS cwd. The
 // debounce below deliberately delays the next probe; without this live check,
 // an old probe can land during that gap and briefly make a session look like
@@ -306,6 +345,8 @@ async function drainRepoStatusRefreshes(): Promise<void> {
 }
 
 export function refreshRepoStatus(cwd?: null | string): Promise<void> {
+  bindRepoStatusBackend()
+
   const target = normalizeCwd(cwd ?? $currentCwd.get())
   const probe = desktopGit()?.repoStatus
 
@@ -375,6 +416,11 @@ export async function refreshAllRepoStatuses(): Promise<void> {
 // on-screen worktree (turn settle, window focus — the tree may have changed
 // under any of them).
 function scheduleRepoStatusRefresh(cwd?: null | string): void {
+  // A backend move is an ownership change, not a cosmetic refresh: wipe
+  // synchronously, before the debounce, so no surface paints a foreign
+  // backend's status while Git re-probes.
+  bindRepoStatusBackend()
+
   if (cwd === undefined) {
     scheduledAllTargets = true
   } else {
@@ -417,6 +463,11 @@ function scheduleRepoStatusRefresh(cwd?: null | string): void {
 // only ever see the NEW repo's last-known facts, never the previous
 // worktree's), then the debounced probe refreshes that repo's truth.
 $currentCwd.subscribe(cwd => scheduleRepoStatusRefresh(cwd))
+
+// The same cwd can be served by another profile or a remote gateway: the
+// connection atom moves → bindRepoStatusBackend wipes the old backend's
+// entries, then the scheduled probe rebuilds truth under the new authority.
+$connection.subscribe(() => scheduleRepoStatusRefresh())
 
 // Switching sessions can land on the same cwd but a different checked-out
 // branch (the agent ran `git checkout` in another session's terminal). The cwd
@@ -465,6 +516,7 @@ export function _resetCodingStatusForTests(): void {
   seqByCwd.clear()
   registeredCwds.clear()
   repoStatusRefreshInFlight = null
+  repoStatusBackendKey = desktopFsCacheKey()
   $repoStatusByCwd.set({})
   $repoWorktreesByCwd.set({})
   $repoStatusLoading.set(false)

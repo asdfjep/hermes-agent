@@ -1,19 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { HermesRepoStatus } from '@/global'
+import type { HermesGitWorktree, HermesRepoStatus } from '@/global'
 
 import {
+  $repoChangeByPath,
   $repoStatus,
   $repoStatusByCwd,
   $repoStatusLoading,
+  $repoWorktrees,
+  $repoWorktreesByCwd,
   _resetCodingStatusForTests,
   refreshAllRepoStatuses,
   refreshRepoStatus,
   registerRepoStatusCwd,
   repoChangeKindForPath,
-  repoStatusForCwd
+  repoStatusForCwd,
+  repoWorktreesForCwd
 } from './coding-status'
-import { $currentCwd, $selectedStoredSessionId } from './session'
+import { $connection, $currentCwd, $selectedStoredSessionId } from './session'
 
 const sampleStatus: HermesRepoStatus = {
   branch: 'feature/login',
@@ -49,18 +53,22 @@ describe('refreshRepoStatus', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     _resetCodingStatusForTests()
+    $connection.set(null)
     $currentCwd.set('')
     $selectedStoredSessionId.set(null)
-    // Drain the cwd/session subscribe side-effects the sets above kick off.
+    // Drain the cwd/session/connection subscribe side-effects the sets above
+    // kick off.
     vi.advanceTimersByTime(200)
     delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
     _resetCodingStatusForTests()
   })
 
   afterEach(() => {
+    vi.unstubAllGlobals()
     _resetCodingStatusForTests()
     vi.clearAllTimers()
     vi.useRealTimers()
+    $connection.set(null)
     delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
   })
 
@@ -145,6 +153,103 @@ describe('refreshRepoStatus', () => {
     // instantly — but it must not leak onto the main rail via $repoStatus.
     expect($repoStatus.get()).toBeNull()
     expect(repoStatusForCwd('/repo-a').get()).toEqual(sampleStatus)
+  })
+
+  it('drops the primary status, worktrees, and changed-path tints the moment the cwd moves', () => {
+    const status = {
+      ...sampleStatus,
+      branch: 'feature/a',
+      files: [{ conflicted: false, path: 'src/a.ts', staged: false, unstaged: true, untracked: false }]
+    }
+    const worktrees: HermesGitWorktree[] = [
+      { branch: 'feature/a', detached: false, isMain: true, locked: false, path: '/repo-a' }
+    ]
+
+    $currentCwd.set('/repo-a')
+    $repoStatusByCwd.set({ '/repo-a': status })
+    $repoWorktreesByCwd.set({ '/repo-a': worktrees })
+    expect($repoChangeByPath.get().get('/repo-a/src/a.ts')).toBe('modified')
+
+    $currentCwd.set('/repo-b')
+
+    // The primary computed re-keys instantly — the previous repo's row is
+    // still cached under ITS cwd, but nothing of it can paint on the new cwd.
+    expect($repoStatus.get()).toBeNull()
+    expect($repoWorktrees.get()).toEqual([])
+    expect($repoChangeByPath.get()).toEqual(new Map())
+  })
+
+  it('wipes every cached entry immediately when the filesystem backend changes at the same cwd', () => {
+    $currentCwd.set('/workspace')
+    $repoStatusByCwd.set({ '/workspace': { ...sampleStatus, branch: 'feature/a' } })
+    $repoWorktreesByCwd.set({
+      '/workspace': [{ branch: 'feature/a', detached: false, isMain: true, locked: false, path: '/workspace' }]
+    })
+
+    // The same path is now served by another profile/backend: the identity
+    // flip must clear synchronously — before any debounced probe can run.
+    $connection.set({ baseUrl: 'http://profile-b.test', mode: 'local', profile: 'profile-b' } as never)
+
+    expect($repoStatusByCwd.get()).toEqual({})
+    expect($repoWorktreesByCwd.get()).toEqual({})
+    expect($repoStatus.get()).toBeNull()
+    expect($repoWorktrees.get()).toEqual([])
+  })
+
+  it('keeps the last-known status visible while a fresh probe for the same cwd runs', async () => {
+    let resolveRefresh!: (status: HermesRepoStatus | null) => void
+    stubProbe(
+      () =>
+        new Promise<HermesRepoStatus | null>(resolve => {
+          resolveRefresh = resolve
+        })
+    )
+
+    $currentCwd.set('/repo')
+    $repoStatusByCwd.set({ '/repo': { ...sampleStatus, branch: 'feature/a' } })
+
+    const next = refreshRepoStatus('/repo')
+
+    // A refresh is not a clear: the rail keeps painting the last-known row
+    // until the new result lands.
+    expect($repoStatus.get()).toMatchObject({ branch: 'feature/a' })
+
+    resolveRefresh({ ...sampleStatus, branch: 'feature/b' })
+    await next
+
+    expect($repoStatus.get()).toMatchObject({ branch: 'feature/b' })
+  })
+
+  it('lands a late worktree list under its own cwd, never on the primary', async () => {
+    let resolveWorktrees!: (worktrees: HermesGitWorktree[]) => void
+    const worktrees = new Promise<HermesGitWorktree[]>(resolve => {
+      resolveWorktrees = resolve
+    })
+    const worktreeList = vi.fn(() => worktrees)
+    const list: HermesGitWorktree[] = [
+      { branch: 'feature/a', detached: false, isMain: true, locked: false, path: '/repo-a' }
+    ]
+
+    ;(window as unknown as { hermesDesktop?: unknown }).hermesDesktop = {
+      git: { repoStatus: vi.fn(async () => ({ ...sampleStatus, branch: 'feature/a' })), worktreeList }
+    }
+    $currentCwd.set('/repo-a')
+    const first = refreshRepoStatus('/repo-a')
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(worktreeList).toHaveBeenCalledWith('/repo-a')
+
+    $currentCwd.set('/repo-b')
+    resolveWorktrees(list)
+    await first
+    await vi.runAllTicks()
+
+    // /repo-a's row belongs to /repo-a (its tile can paint it); the primary,
+    // now on /repo-b, reads nothing.
+    expect($repoStatus.get()).toBeNull()
+    expect($repoWorktrees.get()).toEqual([])
+    expect(repoWorktreesForCwd('/repo-a').get()).toEqual(list)
   })
 
   it('keeps independent statuses for two live worktrees', async () => {

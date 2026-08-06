@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
@@ -82,6 +82,21 @@ export function WorktreeDialog() {
   // and the user does not reopen the dialog.
   const [repoPath, setRepoPath] = useState('')
   const [projectOpen, setProjectOpen] = useState(false)
+  const repoContextEpoch = useRef(0)
+  const repoPathRef = useRef(repoPath)
+
+  // A repo switch (dialog re-target, project picker) swaps the dialog's Git
+  // authority. Bump the epoch before the next paint so a late branch-list or
+  // start-work response from the previous project cannot land in the new
+  // context's state.
+  useLayoutEffect(() => {
+    if (repoPathRef.current === repoPath) {
+      return
+    }
+
+    repoPathRef.current = repoPath
+    repoContextEpoch.current += 1
+  }, [repoPath])
 
   // Every project with a working root is a valid target. The list is deduped by
   // path, because an auto project and a user project can share one folder.
@@ -140,14 +155,23 @@ export function WorktreeDialog() {
       return
     }
 
+    const contextEpoch = repoContextEpoch.current
     setBranchesLoading(true)
 
     try {
-      setBranches(await listRepoBranches(repoPath))
+      const list = await listRepoBranches(repoPath)
+
+      if (contextEpoch === repoContextEpoch.current) {
+        setBranches(list)
+      }
     } catch {
-      setBranches([])
+      if (contextEpoch === repoContextEpoch.current) {
+        setBranches([])
+      }
     } finally {
-      setBranchesLoading(false)
+      if (contextEpoch === repoContextEpoch.current) {
+        setBranchesLoading(false)
+      }
     }
   }, [repoPath])
 
@@ -164,19 +188,24 @@ export function WorktreeDialog() {
       return
     }
 
+    const contextEpoch = repoContextEpoch.current
     setPending(true)
 
     try {
       const result = await startWorkInRepo(repoPath, { base: selectedBase || undefined, branch, name: branch })
 
-      if (result) {
+      if (result && contextEpoch === repoContextEpoch.current) {
         started(result.path)
         setName('')
       }
     } catch (err) {
-      notifyError(err, p.startWorkFailed)
+      if (contextEpoch === repoContextEpoch.current) {
+        notifyError(err, p.startWorkFailed)
+      }
     } finally {
-      setPending(false)
+      if (contextEpoch === repoContextEpoch.current) {
+        setPending(false)
+      }
     }
   }
 
@@ -185,6 +214,7 @@ export function WorktreeDialog() {
       return
     }
 
+    const contextEpoch = repoContextEpoch.current
     setPending(true)
 
     try {
@@ -199,13 +229,17 @@ export function WorktreeDialog() {
         result = await startWorkInRepo(repoPath, { existingBranch: branch.name })
       }
 
-      if (result) {
+      if (result && contextEpoch === repoContextEpoch.current) {
         started(result.path)
       }
     } catch (err) {
-      notifyError(err, p.startWorkFailed)
+      if (contextEpoch === repoContextEpoch.current) {
+        notifyError(err, p.startWorkFailed)
+      }
     } finally {
-      setPending(false)
+      if (contextEpoch === repoContextEpoch.current) {
+        setPending(false)
+      }
     }
   }
 
