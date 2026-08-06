@@ -1240,12 +1240,24 @@ def init_agent(
                     # Look up the actual env var name from the provider
                     # config — some providers use non-standard names
                     # (e.g. alibaba → DASHSCOPE_API_KEY, not ALIBABA_API_KEY).
-                    _env_hint = f"{_explicit.upper()}_API_KEY"
+                    _missing_credentials_description = "no API key was found"
+                    _credential_setup_hint = (
+                        f"Set the {_explicit.upper()}_API_KEY environment variable"
+                    )
                     try:
                         from hermes_cli.auth import PROVIDER_REGISTRY
                         _pcfg = PROVIDER_REGISTRY.get(_explicit)
                         if _pcfg and _pcfg.api_key_env_vars:
-                            _env_hint = _pcfg.api_key_env_vars[0]
+                            _credential_setup_hint = (
+                                f"Set the {_pcfg.api_key_env_vars[0]} environment variable"
+                            )
+                        elif _pcfg and _pcfg.auth_type != "api_key":
+                            _missing_credentials_description = (
+                                "its authentication credentials could not be resolved"
+                            )
+                            _credential_setup_hint = (
+                                "Re-authenticate with `hermes model` and complete the sign-in flow"
+                            )
                     except Exception:
                         pass
                     # --- Init-time fallback (#17929) ---
@@ -1294,9 +1306,9 @@ def init_agent(
                             break
                     if not _fb_resolved:
                         raise RuntimeError(
-                            f"Provider '{_explicit}' is set in config.yaml but no API key "
-                            f"was found. Set the {_env_hint} environment "
-                            f"variable, or switch to a different provider with `hermes model`."
+                            f"Provider '{_explicit}' is set in config.yaml but "
+                            f"{_missing_credentials_description}. {_credential_setup_hint}, "
+                            "or switch to a different provider with `hermes model`."
                         )
                 if not getattr(agent, "_fallback_activated", False):
                     # No provider configured — reject with a clear message.
