@@ -346,3 +346,152 @@ def test_dependent_schemas_still_recursively_sanitized():
     assert dep_schemas["owner"] == {"type": "object", "properties": {}}, (
         f"dependentSchemas['owner'] was not fully sanitized: {dep_schemas['owner']!r}"
     )
+
+
+def test_unrename_tool_args_prefixItems_basic():
+    original_params = {
+        "type": "object",
+        "properties": {
+            "tuple": {
+                "type": "array",
+                "prefixItems": [
+                    {
+                        "type": "object",
+                        "properties": {"bad~key": {"type": "string"}},
+                    }
+                ],
+            }
+        },
+    }
+    model_args = {"tuple": [{"bad_key": "test"}]}
+    restored = unrename_tool_args(original_params, model_args)
+    assert restored["tuple"][0] == {"bad~key": "test"}
+
+
+def test_prefix_items_sanitize_and_unrename_round_trip():
+    original_params = {
+        "type": "object",
+        "properties": {
+            "tuple": {
+                "type": "array",
+                "prefixItems": [
+                    {
+                        "type": "object",
+                        "properties": {"bad~key": {"type": "string"}},
+                    }
+                ],
+            }
+        },
+    }
+    sanitized_tools = sanitize_tool_schemas([
+        _tool("t", copy.deepcopy(original_params))
+    ])
+    sanitized_params = sanitized_tools[0]["function"]["parameters"]
+    tuple_item = sanitized_params["properties"]["tuple"]["prefixItems"][0]
+    assert set(tuple_item["properties"]) == {"bad_key"}
+
+    model_args = {"tuple": [{"bad_key": "test"}]}
+    assert unrename_tool_args(original_params, model_args) == {
+        "tuple": [{"bad~key": "test"}]
+    }
+
+
+def test_unrename_tool_args_prefixItems_positional():
+    original_params = {
+        "type": "object",
+        "properties": {
+            "tuple": {
+                "type": "array",
+                "prefixItems": [
+                    {
+                        "type": "object",
+                        "properties": {"first~key": {"type": "string"}},
+                    },
+                    {
+                        "type": "object",
+                        "properties": {"second~key": {"type": "string"}},
+                    },
+                ],
+            }
+        },
+    }
+    model_args = {"tuple": [{"first_key": "a"}, {"second_key": "b"}]}
+    restored = unrename_tool_args(original_params, model_args)
+    assert restored["tuple"][0] == {"first~key": "a"}
+    assert restored["tuple"][1] == {"second~key": "b"}
+
+
+def test_unrename_tool_args_prefixItems_and_items():
+    original_params = {
+        "type": "object",
+        "properties": {
+            "tuple": {
+                "type": "array",
+                "prefixItems": [
+                    {
+                        "type": "object",
+                        "properties": {"pos~key": {"type": "string"}},
+                    }
+                ],
+                "items": {
+                    "type": "object",
+                    "properties": {"trail~key": {"type": "string"}},
+                },
+            }
+        },
+    }
+    model_args = {"tuple": [{"pos_key": "a"}, {"trail_key": "b"}, {"trail_key": "c"}]}
+    restored = unrename_tool_args(original_params, model_args)
+    assert restored["tuple"][0] == {"pos~key": "a"}
+    assert restored["tuple"][1] == {"trail~key": "b"}
+    assert restored["tuple"][2] == {"trail~key": "c"}
+
+
+def test_unrename_tool_args_nested_prefixItems():
+    original_params = {
+        "type": "object",
+        "properties": {
+            "tuple": {
+                "type": "array",
+                "prefixItems": [
+                    {
+                        "type": "array",
+                        "prefixItems": [
+                            {
+                                "type": "object",
+                                "properties": {"bad~key": {"type": "string"}},
+                            }
+                        ],
+                    }
+                ],
+            }
+        },
+    }
+    model_args = {"tuple": [[{"bad_key": "value"}]]}
+
+    assert unrename_tool_args(original_params, model_args) == {
+        "tuple": [[{"bad~key": "value"}]]
+    }
+
+
+def test_unrename_tool_args_nested_homogeneous_items():
+    original_params = {
+        "type": "object",
+        "properties": {
+            "rows": {
+                "type": "array",
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"bad~key": {"type": "string"}},
+                    },
+                },
+            }
+        },
+    }
+    model_args = {"rows": [[{"bad_key": "a"}], [{"bad_key": "b"}]]}
+
+    assert unrename_tool_args(original_params, model_args) == {
+        "rows": [[{"bad~key": "a"}], [{"bad~key": "b"}]]
+    }
